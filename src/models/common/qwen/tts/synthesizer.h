@@ -13,6 +13,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -20,7 +21,10 @@ namespace ninfer::models::qwen::tts {
 
 struct EmbeddedVoicePreset {
     std::string name;
+    bool embedded = true;
     std::vector<std::int32_t> prompt_tokens;
+    // Non-empty only for dynamically registered voices (embedded voices alias weight_slab).
+    std::shared_ptr<DeviceBuffer> owned_buf;
     Tensor prompt_mels_dev{}; // FP32 [80, T_prompt_mel]
     Tensor spk_emb_dev{};     // FP32 [192]
 };
@@ -29,7 +33,7 @@ struct EmbeddedVoicePreset {
 //   Stage 1: 20-layer BF16 Llama speech code generator (emb_text + L2Norm(projector_semantic(hidden)))
 //   Stage 2: FP32 Flow matching (UpsampleConformerEncoderV2 + 10-step CFG=0.7 16-layer DiT)
 //   Stage 3: FP32 HiFT vocoder (ConvRNNF0Predictor + SineGen2 + ConvTranspose1d/Snake ResBlocks + iSTFT)
-// Zero runtime ONNXRuntime / Python dependencies.
+// Supports both one-shot synthesis and incremental streaming sessions with dynamic voice presets.
 class MiniCpmSpeechSynthesizer final : public model::AudioSynthesizer {
 public:
     MiniCpmSpeechSynthesizer(const artifact::Reader& reader, MiniCpmTtsConfig config,
@@ -40,11 +44,21 @@ public:
     MiniCpmSpeechSynthesizer& operator=(const MiniCpmSpeechSynthesizer&) = delete;
 
     [[nodiscard]] std::vector<std::string> available_voices() const override;
+    [[nodiscard]] std::vector<model::VoiceDescriptor> list_voices() const override;
     [[nodiscard]] std::string default_voice() const override;
     [[nodiscard]] std::size_t device_weight_bytes() const noexcept override;
 
     [[nodiscard]] model::SpeechSynthesisResult
     synthesize(const model::SpeechSynthesisRequest& request) override;
+
+    [[nodiscard]] std::unique_ptr<model::SpeechSynthesisSession>
+    create_stream(const model::SpeechStreamOptions& options) override;
+
+    void register_voice(std::string name, std::span<const std::int32_t> prompt_tokens,
+                        std::span<const float> prompt_mels_80_by_t,
+                        std::span<const float> spk_emb_192) override;
+
+    bool remove_voice(std::string_view name) override;
 
     // Deterministic sub-stage hooks used by GPU numerical verification tests against PyTorch golden refs.
     [[nodiscard]] std::pair<std::vector<float>, std::vector<float>>
@@ -64,10 +78,11 @@ public:
     [[nodiscard]] static std::vector<std::uint8_t>
     encode_raw_pcm16(std::span<const float> samples);
 
-private:
     struct Impl;
+
+private:
     std::unique_ptr<Impl> impl_;
-    std::mutex mu_;
+    mutable std::mutex mu_;
 };
 
 } // namespace ninfer::models::qwen::tts

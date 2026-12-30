@@ -682,19 +682,23 @@ struct MiniCpmSpeechSynthesizer::Impl {
         }
     }
 
-    // Build condition embeddings [H=768, cond_len = K + 2] (BF16) on GPU.
+    // Build condition embeddings [H=768, cond_len] (BF16) on GPU.
+    // Layout matches MiniCPM-o build_tts_condition:
+    //   [emb_text(text_tokens) + L2Norm(projector(hidden)), (text_eos if append_text_eos), audio_bos]
     Tensor build_tts_condition_embeds(std::span<const TokenId> text_tokens,
                                       std::span<const std::uint16_t> text_hidden_bf16,
-                                      WorkspaceArena& ws, const ExecutionView& exec) {
+                                      WorkspaceArena& ws, const ExecutionView& exec,
+                                      bool append_text_eos = true) {
         const auto K  = static_cast<std::int32_t>(text_tokens.size());
         const auto H  = static_cast<std::int32_t>(cfg.hidden_size);
         const auto LD = static_cast<std::int32_t>(cfg.llm_dim);
-        if (K <= 0 || text_hidden_bf16.size() != static_cast<std::size_t>(K) * LD) {
+        if (K < 0 || text_hidden_bf16.size() != static_cast<std::size_t>(K) * LD) {
             throw std::invalid_argument("MiniCpmTtsDecoder: invalid text_tokens/hidden shape");
         }
-        const std::int32_t cond_len = K + 2;
+        const std::int32_t extra    = append_text_eos ? 2 : 1;
+        const std::int32_t cond_len = K + extra;
 
-        // 1. Gather emb_text rows for [text_tokens..., text_eos, audio_bos] on host -> GPU
+        // 1. Gather emb_text rows for [text_tokens..., (text_eos), audio_bos] on host -> GPU
         std::vector<std::uint16_t> h_emb(static_cast<std::size_t>(cond_len) * H, 0U);
         auto copy_row = [&](std::int32_t dst_col, TokenId tid) {
             if (tid < 0 || static_cast<std::uint32_t>(tid) >= cfg.num_text_tokens) {
@@ -705,15 +709,19 @@ struct MiniCpmSpeechSynthesizer::Impl {
                         static_cast<std::size_t>(H) * sizeof(std::uint16_t));
         };
         for (std::int32_t i = 0; i < K; ++i) { copy_row(i, text_tokens[static_cast<std::size_t>(i)]); }
-        copy_row(K, cfg.text_eos_token_id);
-        copy_row(K + 1, cfg.audio_bos_token_id);
+        if (append_text_eos) {
+            copy_row(K, cfg.text_eos_token_id);
+            copy_row(K + 1, cfg.audio_bos_token_id);
+        } else {
+            copy_row(K, cfg.audio_bos_token_id);
+        }
 
         Tensor cond_dev = ws.alloc_tensor(DType::BF16, {H, cond_len});
         upload_bytes(cond_dev.memory_span(), h_emb.data(), h_emb.size() * sizeof(std::uint16_t),
                      exec);
 
         // 2. Project LLM hidden states: L2Norm(linear2(ReLU(linear1(h)))) and add to cols [0..K-1]
-        {
+        if (K > 0) {
             auto scope   = ws.scope();
             Tensor h_in  = ws.alloc_tensor(DType::BF16, {LD, K});
             Tensor h_mid = ws.alloc_tensor(DType::BF16, {H, K});
@@ -1436,7 +1444,310 @@ MiniCpmSpeechSynthesizer::MiniCpmSpeechSynthesizer(const artifact::Reader& reade
 MiniCpmSpeechSynthesizer::~MiniCpmSpeechSynthesizer() = default;
 
 std::vector<std::string> MiniCpmSpeechSynthesizer::available_voices() const {
-    return impl_->cfg.voices;
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::string> out;
+    out.reserve(impl_->voices.size());
+    for (const auto& v : impl_->cfg.voices) {
+        if (impl_->voices.contains(v)) { out.push_back(v); }
+    }
+    for (const auto& [name, vp] : impl_->voices) {
+        if (!vp.embedded) { out.push_back(name); }
+    }
+    return out;
+}
+
+std::vector<model::VoiceDescriptor> MiniCpmSpeechSynthesizer::list_voices() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<model::VoiceDescriptor> out;
+    out.reserve(impl_->voices.size());
+    for (const auto& v : impl_->cfg.voices) {
+        if (auto it = impl_->voices.find(v); it != impl_->voices.end()) {
+            out.push_back(model::VoiceDescriptor{
+                it->second.name, it->second.embedded,
+                static_cast<std::uint32_t>(it->second.prompt_tokens.size())});
+        }
+    }
+    for (const auto& [name, vp] : impl_->voices) {
+        if (!vp.embedded) {
+            out.push_back(model::VoiceDescriptor{
+                vp.name, false, static_cast<std::uint32_t>(vp.prompt_tokens.size())});
+        }
+    }
+    return out;
+}
+
+void MiniCpmSpeechSynthesizer::register_voice(std::string name,
+                                              std::span<const std::int32_t> prompt_tokens,
+                                              std::span<const float> prompt_mels_80_by_t,
+                                              std::span<const float> spk_emb_192) {
+    if (name.empty() || prompt_tokens.empty()) {
+        throw std::invalid_argument("register_voice: name and prompt_tokens must be non-empty");
+    }
+    const std::size_t t_mel = prompt_tokens.size() * 2U;
+    if (prompt_mels_80_by_t.size() != 80U * t_mel) {
+        throw std::invalid_argument("register_voice: prompt_mels size must equal 80 * 2 * len(prompt_tokens)");
+    }
+    if (spk_emb_192.size() != 192U) {
+        throw std::invalid_argument("register_voice: spk_emb must have 192 floats");
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto exec         = impl_->dev.view(StreamDomain::Compute);
+    const std::size_t m_sz  = prompt_mels_80_by_t.size() * sizeof(float);
+    const std::size_t s_off = align_up(m_sz, 256U);
+    const std::size_t s_sz  = spk_emb_192.size() * sizeof(float);
+    const std::size_t total = align_up(s_off + s_sz, 256U);
+
+    auto buf = std::make_shared<DeviceBuffer>(impl_->dev.device_id(), total);
+    MemorySpan m_span = buf->span().subspan(0, m_sz);
+    MemorySpan s_span = buf->span().subspan(s_off, s_sz);
+    upload_bytes(m_span, prompt_mels_80_by_t.data(), m_sz, exec);
+    upload_bytes(s_span, spk_emb_192.data(), s_sz, exec);
+    impl_->dev.synchronize(StreamDomain::Compute);
+
+    EmbeddedVoicePreset vp{};
+    vp.name          = name;
+    vp.embedded      = false;
+    vp.prompt_tokens.assign(prompt_tokens.begin(), prompt_tokens.end());
+    vp.owned_buf     = std::move(buf);
+    vp.prompt_mels_dev = Tensor(m_span, DType::FP32, {80, static_cast<std::int32_t>(t_mel)});
+    vp.spk_emb_dev     = Tensor(s_span, DType::FP32, {192});
+    impl_->voices.insert_or_assign(std::move(name), std::move(vp));
+}
+
+bool MiniCpmSpeechSynthesizer::remove_voice(std::string_view name) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = impl_->voices.find(std::string(name));
+    if (it == impl_->voices.end() || it->second.embedded) { return false; }
+    impl_->voices.erase(it);
+    return true;
+}
+
+namespace {
+
+class MiniCpmSpeechSynthesisSession final : public model::SpeechSynthesisSession {
+public:
+    MiniCpmSpeechSynthesisSession(MiniCpmSpeechSynthesizer::Impl& synth, std::mutex& mu,
+                                  model::SpeechStreamOptions opts)
+        : synth_(synth), mu_(mu), opts_(std::move(opts)),
+          rng_(opts_.seed != 0ULL ? opts_.seed : 0x5454533535ULL) {
+        if (opts_.max_codes_per_chunk == 0U) { opts_.max_codes_per_chunk = 26U; }
+        if (opts_.first_flush_min_codes == 0U) { opts_.first_flush_min_codes = 12U; }
+    }
+
+    void set_voice(std::string voice) override { opts_.voice = std::move(voice); }
+
+    void reset_turn() override {
+        tts_pos_             = 0;
+        all_codes_.clear();
+        t2w_cursor_          = 0;
+        crossfade_tail_.clear();
+        first_chunk_flushed_ = false;
+        chunk_counter_       = 0;
+        kv_buf_.reset();
+        k_caches_.clear();
+        v_caches_.clear();
+    }
+
+    model::SpeechChunkOutput push_text_chunk(std::span<const TokenId> text_tokens,
+                                             std::span<const std::uint16_t> text_hidden_bf16,
+                                             bool end_of_turn) override {
+        model::SpeechChunkOutput out{};
+        out.sample_rate = synth_.cfg.sample_rate;
+        out.is_final    = end_of_turn;
+        if (text_tokens.empty() && !end_of_turn) { return out; }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto exec     = synth_.dev.view(StreamDomain::Compute);
+        const auto H        = static_cast<std::int32_t>(synth_.cfg.hidden_size);
+        const auto eos_tok  = synth_.cfg.eos_audio_token();
+        const std::int32_t max_seq =
+            static_cast<std::int32_t>(std::min<std::uint32_t>(synth_.cfg.max_position_embeddings, 2560U));
+
+        ensure_kv_allocated(max_seq);
+
+        const std::int32_t cond_len =
+            static_cast<std::int32_t>(text_tokens.size()) + (end_of_turn ? 2 : 1);
+        const std::size_t ws_bytes = std::max<std::size_t>(
+            std::size_t{32} << 20,
+            static_cast<std::size_t>(cond_len) * 65536U + (std::size_t{16} << 20));
+        DeviceBuffer ws_buf(synth_.dev.device_id(), ws_bytes);
+        WorkspaceArena ws(ws_buf.span());
+
+        // 1. Incremental 20L TTS Llama decode matching MiniCPM-o generate_chunk KV invariants.
+        if (tts_pos_ + cond_len + 2 < max_seq && (!text_tokens.empty() || tts_pos_ > 0)) {
+            Tensor cond_dev = synth_.build_tts_condition_embeds(
+                text_tokens, text_hidden_bf16, ws, exec, /*append_text_eos=*/end_of_turn);
+            Tensor tok_emb_dev = ws.alloc_tensor(DType::BF16, {H, 1});
+
+            const std::int32_t rem_kv = max_seq - (tts_pos_ + cond_len) - 1;
+            const std::int32_t rem_speech =
+                static_cast<std::int32_t>(opts_.max_speech_tokens) -
+                static_cast<std::int32_t>(all_codes_.size());
+            const std::int32_t cap = std::max<std::int32_t>(0, std::min(rem_kv, rem_speech));
+            const std::int32_t max_steps =
+                end_of_turn ? cap : std::min<std::int32_t>(cap, static_cast<std::int32_t>(opts_.max_codes_per_chunk));
+
+            model::SpeechSynthesisRequest sreq{};
+            sreq.temperature        = opts_.temperature;
+            sreq.top_p              = opts_.top_p;
+            sreq.min_p              = opts_.min_p;
+            sreq.top_k              = opts_.top_k;
+            sreq.repetition_penalty = opts_.repetition_penalty;
+
+            std::vector<std::int32_t> chunk_codes;
+            chunk_codes.reserve(static_cast<std::size_t>(max_steps));
+            std::int32_t pending_tok = -1;
+            bool hit_eos             = false;
+
+            for (std::int32_t step = 0; step < max_steps; ++step) {
+                std::vector<float> logits;
+                if (step == 0) {
+                    logits = synth_.run_tts_llama_step(cond_dev, tts_pos_, k_caches_, v_caches_, ws,
+                                                       exec);
+                    tts_pos_ += cond_len;
+                } else {
+                    upload_bytes(tok_emb_dev.memory_span(),
+                                 synth_.emb_code_bf16.data() +
+                                     static_cast<std::size_t>(pending_tok) * H,
+                                 static_cast<std::size_t>(H) * sizeof(std::uint16_t), exec);
+                    logits = synth_.run_tts_llama_step(tok_emb_dev, tts_pos_, k_caches_, v_caches_,
+                                                       ws, exec);
+                    tts_pos_ += 1;
+                    chunk_codes.push_back(pending_tok);
+                    all_codes_.push_back(pending_tok);
+                }
+
+                // Avoid premature EOS on intermediate non-final chunks when we haven't produced
+                // enough codes yet unless the model strongly ends this chunk.
+                if (!end_of_turn && step == 0) {
+                    logits[static_cast<std::size_t>(eos_tok)] = -1.0e9F;
+                }
+                const std::int32_t next =
+                    sample_tts_token(logits, all_codes_, sreq, rng_, /*apply_filters=*/step > 0);
+                if (next == eos_tok) {
+                    hit_eos = true;
+                    break;
+                }
+                pending_tok = next;
+            }
+            // On end_of_turn without EOS (hit budget), still keep the last sampled code.
+            if (end_of_turn && !hit_eos && pending_tok >= 0 && pending_tok != eos_tok) {
+                all_codes_.push_back(pending_tok);
+            }
+        }
+
+        // 2. Sliding-window Flow DiT + HiFT vocoder with 20 ms Hann crossfade.
+        constexpr std::size_t kChunkCodes       = 25U;
+        constexpr std::size_t kLookaheadCodes   = 3U;
+        constexpr std::size_t kContextCodes     = 75U;
+        constexpr std::size_t kSamplesPerCode   = 960U; // 24000 Hz / 25 Hz
+        constexpr std::size_t kCrossfadeSamples = 480U; // 20 ms raised-cosine crossfade
+
+        const std::size_t avail =
+            all_codes_.size() > t2w_cursor_ ? (all_codes_.size() - t2w_cursor_) : 0U;
+        const std::size_t min_trigger = first_chunk_flushed_
+                                            ? (kChunkCodes + kLookaheadCodes)
+                                            : (static_cast<std::size_t>(opts_.first_flush_min_codes) +
+                                               kLookaheadCodes);
+
+        const bool should_flush = (end_of_turn && avail > 0U) || (!end_of_turn && avail >= min_trigger);
+        if (should_flush) {
+            const std::size_t emit_end =
+                end_of_turn ? all_codes_.size() : (all_codes_.size() - kLookaheadCodes);
+            const std::size_t la_end =
+                end_of_turn ? all_codes_.size() : std::min(all_codes_.size(), emit_end + kLookaheadCodes);
+            const std::size_t ctx_start =
+                (t2w_cursor_ > kContextCodes) ? (t2w_cursor_ - kContextCodes) : 0U;
+
+            std::span<const std::int32_t> window_codes(all_codes_.data() + ctx_start,
+                                                       la_end - ctx_start);
+            const auto& vp = synth_.resolve_voice(opts_.voice);
+            const std::uint64_t chunk_seed =
+                (opts_.seed != 0ULL ? opts_.seed : 0x545453ULL) ^
+                (static_cast<std::uint64_t>(++chunk_counter_) * 0x9E3779B97F4A7C15ULL);
+            const auto mel_win = synth_.run_flow_inference(window_codes, vp, {}, chunk_seed);
+            const auto t_mel   = static_cast<std::int32_t>(window_codes.size() * 2U);
+            const auto wav_win = synth_.run_hift_vocoder(mel_win, t_mel, {}, chunk_seed);
+
+            const std::size_t rel_start =
+                std::min(wav_win.size(), (t2w_cursor_ - ctx_start) * kSamplesPerCode);
+            const std::size_t rel_end =
+                std::min(wav_win.size(), (emit_end - ctx_start) * kSamplesPerCode);
+
+            if (rel_end > rel_start) {
+                std::vector<float> chunk_wav(wav_win.begin() + static_cast<std::ptrdiff_t>(rel_start),
+                                             wav_win.begin() + static_cast<std::ptrdiff_t>(rel_end));
+                // Apply smooth Hann crossfade with previous chunk's lookahead tail.
+                if (!crossfade_tail_.empty()) {
+                    const std::size_t n_fade = std::min(crossfade_tail_.size(), chunk_wav.size());
+                    for (std::size_t i = 0; i < n_fade; ++i) {
+                        const double t =
+                            (static_cast<double>(i) + 0.5) / static_cast<double>(n_fade);
+                        const float w_new = static_cast<float>(0.5 * (1.0 - std::cos(kPi * t)));
+                        const float w_old = 1.0F - w_new;
+                        chunk_wav[i]      = w_old * crossfade_tail_[i] + w_new * chunk_wav[i];
+                    }
+                }
+                // Save lookahead overlap tail for the next chunk.
+                crossfade_tail_.clear();
+                if (!end_of_turn && rel_end < wav_win.size()) {
+                    const std::size_t tail_n =
+                        std::min<std::size_t>(kCrossfadeSamples, wav_win.size() - rel_end);
+                    crossfade_tail_.assign(wav_win.begin() + static_cast<std::ptrdiff_t>(rel_end),
+                                           wav_win.begin() +
+                                               static_cast<std::ptrdiff_t>(rel_end + tail_n));
+                }
+                out.pcm16_bytes        = MiniCpmSpeechSynthesizer::encode_raw_pcm16(chunk_wav);
+                out.speech_token_count = static_cast<std::uint32_t>(emit_end - t2w_cursor_);
+            }
+            t2w_cursor_          = emit_end;
+            first_chunk_flushed_ = true;
+        }
+
+        if (end_of_turn) { reset_turn(); }
+        return out;
+    }
+
+private:
+    void ensure_kv_allocated(std::int32_t max_seq) {
+        if (kv_buf_) { return; }
+        const auto H = static_cast<std::int32_t>(synth_.cfg.hidden_size);
+        const std::size_t layer_kv_bytes =
+            align_up(static_cast<std::size_t>(max_seq) * H * sizeof(std::uint16_t), 256U);
+        const std::size_t total_kv_bytes = layer_kv_bytes * 2U * synth_.cfg.num_hidden_layers;
+        kv_buf_ = std::make_unique<DeviceBuffer>(synth_.dev.device_id(), total_kv_bytes);
+        k_caches_.resize(synth_.cfg.num_hidden_layers);
+        v_caches_.resize(synth_.cfg.num_hidden_layers);
+        for (std::uint32_t l = 0; l < synth_.cfg.num_hidden_layers; ++l) {
+            const std::size_t off_k = static_cast<std::size_t>(2U * l) * layer_kv_bytes;
+            const std::size_t off_v = static_cast<std::size_t>(2U * l + 1U) * layer_kv_bytes;
+            k_caches_[l] = Tensor(kv_buf_->span().subspan(off_k, layer_kv_bytes), DType::BF16,
+                                  {H, max_seq});
+            v_caches_[l] = Tensor(kv_buf_->span().subspan(off_v, layer_kv_bytes), DType::BF16,
+                                  {H, max_seq});
+        }
+    }
+
+    MiniCpmSpeechSynthesizer::Impl& synth_;
+    std::mutex& mu_;
+    model::SpeechStreamOptions opts_;
+    std::mt19937_64 rng_;
+    std::unique_ptr<DeviceBuffer> kv_buf_;
+    std::vector<Tensor> k_caches_;
+    std::vector<Tensor> v_caches_;
+    std::int32_t tts_pos_             = 0;
+    std::vector<std::int32_t> all_codes_;
+    std::size_t t2w_cursor_           = 0;
+    std::vector<float> crossfade_tail_;
+    bool first_chunk_flushed_         = false;
+    std::uint32_t chunk_counter_      = 0;
+};
+
+} // namespace
+
+std::unique_ptr<model::SpeechSynthesisSession>
+MiniCpmSpeechSynthesizer::create_stream(const model::SpeechStreamOptions& options) {
+    return std::make_unique<MiniCpmSpeechSynthesisSession>(*impl_, mu_, options);
 }
 
 std::string MiniCpmSpeechSynthesizer::default_voice() const { return impl_->cfg.default_voice; }
