@@ -1,6 +1,7 @@
 add_library(ninfer_net STATIC
   asio_impl.cpp
   mux.cpp
+  websocket.cpp
   http_server.cpp
 )
 target_link_libraries(ninfer_net

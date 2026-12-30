@@ -1,6 +1,7 @@
 if(NOT NINFER_BUILD_ROUTER_ONLY)
   add_library(ninfer_runtime STATIC
-    common/runtime_assembly.cpp)
+    common/runtime_assembly.cpp
+    common/voice_cloner.cpp)
 target_include_directories(ninfer_runtime
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ninfer_runtime
@@ -12,7 +13,10 @@ target_link_libraries(ninfer_runtime
     ninfer_frontends
     ninfer_grammar
     ninfer_serve
-    ninfer_text)
+    ninfer_text
+  PRIVATE
+    ninfer_media
+    ${CMAKE_DL_LIBS})
 if(TARGET ninfer_qwen3_5)
   target_link_libraries(ninfer_runtime PRIVATE ninfer_qwen3_5)
   target_compile_definitions(ninfer_runtime PRIVATE NINFER_HAS_MODEL_QWEN3_5=1)

@@ -16,6 +16,7 @@
 namespace ninfer::net {
 
 class MuxSession;
+class WebSocketSession;
 
 struct TraceContext {
     std::string traceparent;
@@ -117,9 +118,11 @@ class HttpServer {
 public:
     using RequestHandler    = std::function<void(HttpRequest, std::shared_ptr<ResponseStream>)>;
     using MuxUpgradeHandler = std::function<void(std::shared_ptr<MuxSession>)>;
+    using WsUpgradeHandler =
+        std::function<void(HttpRequest, std::shared_ptr<WebSocketSession>)>;
 
     explicit HttpServer(HttpServerConfig config, RequestHandler request_handler,
-                        MuxUpgradeHandler mux_handler = {});
+                        MuxUpgradeHandler mux_handler = {}, WsUpgradeHandler ws_handler = {});
     ~HttpServer();
 
     HttpServer(const HttpServer&)            = delete;

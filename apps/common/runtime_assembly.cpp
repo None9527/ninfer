@@ -1051,18 +1051,21 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     // [model]
     if (const auto mt = root.table("model"); mt.valid()) {
-        constexpr std::array<std::string_view, 17> kAllowedModel = {
+        constexpr std::array<std::string_view, 18> kAllowedModel = {
             "artifact",           "ngram_artifact",      "model_id",           "device",
             "kv_quant",           "index_cache_quant",   "linear_state_dtype", "speculative",
             "draft_tokens",       "proposal_head",       "vision",             "comm_backend",
             "moe_backend",        "moe_decode_backend",  "moe_prefill_backend", "ep_wire",
-            "ngram_placement",
+            "ngram_placement",    "voice_assets_dir",
         };
         mt.reject_unknown_keys(kAllowedModel);
         auto& o = out.driver.rank0_options;
         if (mt.contains("artifact")) { o.artifact_path = mt.string_or("artifact", o.artifact_path); }
         if (mt.contains("ngram_artifact")) {
             o.ngram_artifact_path = mt.string_or("ngram_artifact", o.ngram_artifact_path);
+        }
+        if (mt.contains("voice_assets_dir")) {
+            out.voice_assets_dir = mt.string_or("voice_assets_dir", out.voice_assets_dir);
         }
         if (mt.contains("model_id")) {
             out.serving.model_id = mt.string_or("model_id", out.serving.model_id);

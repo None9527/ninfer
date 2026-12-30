@@ -8,6 +8,7 @@
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/distributed/execution_driver.h"
 #include "common/runtime_assembly.h"
+#include "common/voice_cloner.h"
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/serve/server.h"
 #include "ninfer/version.h"
@@ -99,6 +100,7 @@ void print_usage() {
         "  --index-cache-quant <fmt>    auto | bf16 | fp8 (default: auto = model default)\n"
         "  --linear-state-dtype <fmt>   fp32 | bf16 (default: fp32)\n"
         "  --vision <0|1>               Enable multimodal vision encoder (default: 1)\n"
+        "  --voice-assets-dir <dir>     Optional ONNX voice-cloning assets dir (speech_tokenizer + campplus)\n"
         "\nEngine & Speculative:\n"
         "  --max-context <auto|N>       Max context tokens (default: auto = min(model limit, context capacity))\n"
         "  --max-batch <N>              Max concurrent batch size (default: 64)\n"
@@ -263,6 +265,8 @@ int main(int argc, char** argv) {
                 fe_opts.grammar_compiler_threads = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--model") {
                 cfg.model_id = std::string(next());
+            } else if (arg == "--voice-assets-dir") {
+                launch.voice_assets_dir = std::string(next());
             } else if (arg == "--family") {
                 launch.family_override = std::string(next());
             } else if (arg == "--instance-id") {
@@ -661,6 +665,19 @@ int main(int argc, char** argv) {
         if (dcfg.rank0_options.enable_vision) {
             cfg.multimodal_hook = ninfer::runtime::build_multimodal_hook(*local_inst);
         }
+        if (local_inst->audio_synthesizer() != nullptr) {
+            cfg.audio_synthesizer = local_inst->audio_synthesizer();
+            cfg.tts_bos_token_id  = desc.tts_bos_token_id;
+            cfg.tts_eos_token_id  = desc.tts_eos_token_id;
+            const auto voice_dir  = ninfer::runtime::resolve_voice_assets_dir(
+                launch.voice_assets_dir, node0_artifact);
+            if (!voice_dir.empty()) {
+                cfg.voice_extract_hook = ninfer::runtime::build_voice_extract_hook(voice_dir);
+            }
+            ninfer::log::info("model", "Native audio output enabled (default_voice=" +
+                                           desc.default_audio_voice + ", voices=" +
+                                           std::to_string(desc.audio_voices.size()) + ")");
+        }
         ninfer::runtime::populate_serving_frontend_bootstrap(desc, cfg);
         cfg.frontend_bootstrap.default_chat_template_kwargs_json =
             fe_opts.default_chat_template_kwargs_json;
@@ -669,6 +686,35 @@ int main(int argc, char** argv) {
             launch.family_override.empty() ? desc.frontend_family : launch.family_override;
         const auto& factory = ninfer::frontend::FrontendRegistry::instance().get(effective_family);
         auto frontend_cfg = ninfer::runtime::build_frontend_config(desc, factory, cfg.model_id, fe_opts);
+        if (frontend_cfg.tokenizer) {
+            const auto lookup_tok = [&](std::string_view s) -> ninfer::TokenId {
+                const auto ids = frontend_cfg.tokenizer->encode(s);
+                return ids.size() == 1U ? ids.front() : -1;
+            };
+            auto& dt                   = cfg.duplex_tokens;
+            dt.unit_start              = lookup_tok("<unit>");
+            dt.unit_end                = lookup_tok("</unit>");
+            dt.user_video_slot_start   = lookup_tok("<user_video_slot>");
+            dt.user_video_slot_end     = lookup_tok("</user_video_slot>");
+            dt.user_audio_slot_start   = lookup_tok("<user_audio_slot>");
+            dt.user_audio_slot_end     = lookup_tok("</user_audio_slot>");
+            dt.ai_spoken_slot_start    = lookup_tok("<ai_spoken_slot>");
+            dt.ai_spoken_slot_end      = lookup_tok("</ai_spoken_slot>");
+            dt.listen_token_id         = lookup_tok("<|listen|>");
+            dt.speak_token_id          = lookup_tok("<|speak|>");
+            dt.chunk_eos_token_id      = lookup_tok("<|chunk_eos|>");
+            dt.chunk_tts_eos_token_id  = lookup_tok("<|chunk_tts_eos|>");
+            dt.turn_eos_token_id       = lookup_tok("<|turn_eos|>");
+            if (dt.available()) {
+                ninfer::log::info(
+                    "model",
+                    "Full-duplex Omni protocol enabled (unit=" + std::to_string(dt.unit_start) +
+                        ", listen=" + std::to_string(dt.listen_token_id) +
+                        ", speak=" + std::to_string(dt.speak_token_id) +
+                        ", slot_protocol=" + std::string(dt.ai_spoken_slot_start >= 0 ? "on" : "off") +
+                        ")");
+            }
+        }
         auto grammar = ninfer::runtime::build_grammar_compiler(frontend_cfg, fe_opts);
         auto fe = factory.create(std::move(frontend_cfg));
 

@@ -2,6 +2,7 @@
 #include "ninfer/net/http.h"
 
 #include "mux_internal.h"
+#include "websocket_internal.h"
 
 #include <asio.hpp>
 #include <llhttp.h>
@@ -150,6 +151,7 @@ struct HttpServerState {
     HttpServerConfig config;
     HttpServer::RequestHandler request_handler;
     HttpServer::MuxUpgradeHandler mux_handler;
+    HttpServer::WsUpgradeHandler ws_handler;
 
     asio::io_context ioc;
     std::optional<asio::executor_work_guard<asio::io_context::executor_type>> work_guard;
@@ -170,11 +172,12 @@ struct HttpServerState {
     std::mutex conn_mu;
     std::unordered_set<std::shared_ptr<void>> live_connections;
     std::vector<std::weak_ptr<MuxSession>> live_mux_sessions;
+    std::vector<std::weak_ptr<WebSocketSession>> live_ws_sessions;
 
     HttpServerState(HttpServerConfig cfg, HttpServer::RequestHandler rh,
-                    HttpServer::MuxUpgradeHandler mh)
+                    HttpServer::MuxUpgradeHandler mh, HttpServer::WsUpgradeHandler wh)
         : config(std::move(cfg)), request_handler(std::move(rh)), mux_handler(std::move(mh)),
-          acceptor(ioc) {}
+          ws_handler(std::move(wh)), acceptor(ioc) {}
 
     bool try_reserve_body(std::size_t bytes) noexcept {
         std::size_t cur = inflight_body_bytes.load(std::memory_order_relaxed);
@@ -506,6 +509,7 @@ private:
         uri_too_long_         = false;
         headers_too_large_    = false;
         upgrade_requested_    = false;
+        ws_upgrade_requested_ = false;
         header_bytes_seen_    = 0;
         release_reserved_body();
     }
@@ -595,11 +599,15 @@ private:
             self->cur_req_.query = self->cur_req_.target.substr(qpos + 1);
         }
 
-        // Check same-port Upgrade: ninfer-mux before body checks.
+        // Check same-port Upgrade: ninfer-mux or Upgrade: websocket before body checks.
         if (p->upgrade != 0) {
             const auto upg = self->cur_req_.header("Upgrade");
             if (upg.has_value() && iequals(*upg, "ninfer-mux") && self->server_->mux_handler) {
                 self->upgrade_requested_ = true;
+                return 0; // llhttp returns HPE_PAUSED_UPGRADE right after headers
+            }
+            if (upg.has_value() && iequals(*upg, "websocket") && self->server_->ws_handler) {
+                self->ws_upgrade_requested_ = true;
                 return 0; // llhttp returns HPE_PAUSED_UPGRADE right after headers
             }
         }
@@ -659,7 +667,7 @@ private:
     static int cb_message_complete(llhttp_t* p) {
         auto* self = static_cast<HttpConnection*>(p->data);
         self->header_timer_.cancel();
-        if (self->upgrade_requested_) return 0;
+        if (self->upgrade_requested_ || self->ws_upgrade_requested_) return 0;
         self->message_ready_ = true;
         return HPE_PAUSED;
     }
@@ -724,7 +732,7 @@ private:
         const std::size_t n      = pending_input_.size();
         const llhttp_errno_t err = llhttp_execute(&parser_, start, n);
 
-        if (err == HPE_PAUSED_UPGRADE && upgrade_requested_) {
+        if (err == HPE_PAUSED_UPGRADE && (upgrade_requested_ || ws_upgrade_requested_)) {
             const char* pos = llhttp_get_error_pos(&parser_);
             const std::size_t at =
                 (pos && pos >= start) ? static_cast<std::size_t>(pos - start) : n;
@@ -734,7 +742,11 @@ private:
                 std::memcpy(trailing.data(), start + at, n - at);
             }
             pending_input_.clear();
-            handle_mux_upgrade(std::move(trailing));
+            if (ws_upgrade_requested_) {
+                handle_ws_upgrade(std::move(trailing));
+            } else {
+                handle_mux_upgrade(std::move(trailing));
+            }
             return;
         }
 
@@ -839,6 +851,91 @@ private:
                     self->server_->mux_handler(std::move(sess));
                 }
             }));
+    }
+
+    void handle_ws_upgrade(std::vector<std::byte> trailing) {
+        const auto key = cur_req_.header("Sec-WebSocket-Key");
+        if (!key.has_value() || key->empty()) {
+            send_immediate_error(400, "missing Sec-WebSocket-Key header");
+            return;
+        }
+        upgraded_ = true;
+        header_timer_.cancel();
+        release_reserved_body();
+
+        HttpRequest req = std::move(cur_req_);
+        const auto tp   = req.header("traceparent");
+        req.trace       = TraceContext::from_header_or_new(tp.value_or(""));
+
+        const std::string accept = compute_websocket_accept(*key);
+        std::string selected_proto;
+        if (const auto proto_hdr = req.header("Sec-WebSocket-Protocol");
+            proto_hdr.has_value() && !proto_hdr->empty()) {
+            // Prefer OpenAI Realtime "realtime" subprotocol if offered, else first non-empty token.
+            std::string_view rest = *proto_hdr;
+            while (!rest.empty()) {
+                const auto comma = rest.find(',');
+                std::string_view tok = rest.substr(0, comma);
+                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t'))
+                    tok.remove_prefix(1);
+                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t'))
+                    tok.remove_suffix(1);
+                if (!tok.empty()) {
+                    if (selected_proto.empty()) selected_proto = std::string(tok);
+                    if (iequals(tok, "realtime")) {
+                        selected_proto = std::string(tok);
+                        break;
+                    }
+                }
+                if (comma == std::string_view::npos) break;
+                rest.remove_prefix(comma + 1U);
+            }
+        }
+
+        auto resp = std::make_shared<std::string>(
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " +
+            accept + "\r\n" +
+            (selected_proto.empty() ? std::string{}
+                                    : ("Sec-WebSocket-Protocol: " + selected_proto + "\r\n")) +
+            "\r\n");
+
+        auto self = shared_from_this();
+        asio::async_write(
+            socket_, asio::buffer(*resp),
+            asio::bind_executor(
+                strand_, [self, resp, req = std::move(req), trail = std::move(trailing)](
+                             const asio::error_code& ec, std::size_t) mutable {
+                    if (ec || self->closed_) {
+                        self->close_now(false);
+                        return;
+                    }
+                    std::shared_ptr<WebSocketSession> ws;
+                    {
+                        std::lock_guard lk(self->server_->conn_mu);
+                        self->server_->live_connections.erase(self);
+                        if (self->server_->stopped.load(std::memory_order_acquire)) {
+                            asio::error_code close_ec;
+                            self->socket_.shutdown(asio::ip::tcp::socket::shutdown_both, close_ec);
+                            self->socket_.close(close_ec);
+                            return;
+                        }
+                        WebSocketConfig wcfg{};
+                        wcfg.max_message_bytes =
+                            std::max<std::size_t>(std::size_t{32} << 20,
+                                                  self->server_->config.max_request_body_bytes);
+                        ws = detail::make_websocket_session_from_socket(
+                            self->server_, std::move(self->socket_), wcfg, std::move(trail));
+                        std::erase_if(self->server_->live_ws_sessions,
+                                      [](const auto& s) { return s.expired(); });
+                        self->server_->live_ws_sessions.push_back(ws);
+                    }
+                    if (self->server_->ws_handler && ws) {
+                        self->server_->ws_handler(std::move(req), std::move(ws));
+                    }
+                }));
     }
 
     void dispatch_request() {
@@ -986,6 +1083,7 @@ private:
     bool uri_too_long_               = false;
     bool headers_too_large_          = false;
     bool upgrade_requested_          = false;
+    bool ws_upgrade_requested_       = false;
     bool read_eof_                   = false;
     bool reading_                    = false;
     bool writing_                    = false;
@@ -1135,8 +1233,9 @@ struct HttpServer::Impl {
     std::shared_ptr<HttpServerState> state;
     std::uint16_t bound_port = 0;
 
-    Impl(HttpServerConfig cfg, RequestHandler rh, MuxUpgradeHandler mh)
-        : state(std::make_shared<HttpServerState>(std::move(cfg), std::move(rh), std::move(mh))) {}
+    Impl(HttpServerConfig cfg, RequestHandler rh, MuxUpgradeHandler mh, WsUpgradeHandler wh)
+        : state(std::make_shared<HttpServerState>(std::move(cfg), std::move(rh), std::move(mh),
+                                                  std::move(wh))) {}
 
     void accept_loop() {
         if (state->stopped.load(std::memory_order_acquire)) return;
@@ -1153,9 +1252,9 @@ struct HttpServer::Impl {
 };
 
 HttpServer::HttpServer(HttpServerConfig config, RequestHandler request_handler,
-                       MuxUpgradeHandler mux_handler)
+                       MuxUpgradeHandler mux_handler, WsUpgradeHandler ws_handler)
     : impl_(std::make_unique<Impl>(std::move(config), std::move(request_handler),
-                                   std::move(mux_handler))) {}
+                                   std::move(mux_handler), std::move(ws_handler))) {}
 
 HttpServer::~HttpServer() { stop(); }
 
@@ -1214,6 +1313,15 @@ void HttpServer::stop() {
         st.live_mux_sessions.clear();
     }
     for (auto& m : muxes) m->close();
+    std::vector<std::shared_ptr<WebSocketSession>> wss;
+    {
+        std::lock_guard lk(st.conn_mu);
+        for (const auto& w : st.live_ws_sessions) {
+            if (auto s = w.lock()) wss.push_back(std::move(s));
+        }
+        st.live_ws_sessions.clear();
+    }
+    for (auto& w : wss) w->close(1001, "server shutting down");
     st.work_guard.reset();
     for (auto& th : st.io_threads) {
         if (th.joinable()) th.join();

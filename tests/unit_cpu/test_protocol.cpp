@@ -1487,3 +1487,61 @@ TEST_CASE("Pre-PD contract: optional max_tokens default, non-zero seed entropy, 
         CHECK(mj.find(R"("max_model_len":32768)") != std::string::npos);
     }
 }
+
+TEST_CASE("Responses API audio input_audio, audio.reference_audio, output_audio, and SSE delta") {
+    using namespace ninfer::protocol;
+
+    // 1. Parse /v1/responses input_audio + modalities + audio.reference_audio
+    const auto req = parse_openai_responses_request(R"({
+        "model": "minicpm-o",
+        "modalities": ["text", "audio"],
+        "audio": {"voice": "en", "format": "pcm16", "reference_audio": {"data": "AAAA", "format": "wav"}},
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Respond aloud."},
+                {"type": "input_audio", "input_audio": {"data": "BBBB", "format": "wav"}}
+            ]
+        }]
+    })");
+    REQUIRE(req.messages.size() == 1U);
+    REQUIRE(req.messages[0].media.size() == 1U);
+    CHECK(req.messages[0].media[0].kind == "audio");
+    CHECK(req.messages[0].media[0].uri == "data:audio/wav;base64,BBBB");
+    CHECK(req.audio_output.enabled);
+    CHECK(req.audio_output.voice == "en");
+    CHECK(req.audio_output.format == "pcm16");
+    CHECK(req.audio_output.reference_audio_base64 == "AAAA");
+    CHECK(req.audio_output.reference_audio_format == "wav");
+
+    // 2. Encode /v1/responses non-streaming output_audio item
+    CanonicalCompletion comp;
+    comp.response_id   = "resp_aud_1";
+    comp.model         = "minicpm-o";
+    comp.created_ts    = 1700000000;
+    comp.content       = "Hello world";
+    comp.finish_reason = "stop";
+    comp.audio         = AudioOutputPayload{"audio_1", "UklGRg==", "Hello world", 1700003600};
+    const auto doc     = ninfer::json::Doc::parse(encode_openai_responses_response(comp));
+    const auto output  = doc.root().find("output");
+    REQUIRE(output.is_array());
+    bool found_audio = false;
+    for (const auto item : output.array()) {
+        if (item.find("type").try_string() == "output_audio") {
+            found_audio = true;
+            CHECK(item.find("data").try_string() == "UklGRg==");
+            CHECK(item.find("transcript").try_string() == "Hello world");
+        }
+    }
+    CHECK(found_audio);
+
+    // 3. Emit response.output_audio.delta in Responses SSE stream
+    SseStreamEmitter emitter(ApiFormat::OpenAiResponses, "resp_aud_2", "minicpm-o", 1700000000);
+    std::string wire;
+    emitter.emit_start(wire, 10, 0);
+    CanonicalStreamDelta ad{};
+    ad.audio_delta = AudioOutputPayload{"audio_2", "AAAA", "", 1700003600};
+    emitter.emit_delta(wire, ad);
+    CHECK(wire.find("event: response.output_audio.delta\n") != std::string::npos);
+    CHECK(wire.find(R"("delta":"AAAA")") != std::string::npos);
+}

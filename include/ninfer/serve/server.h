@@ -4,7 +4,9 @@
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/engine.h"
 #include "ninfer/frontend/frontend.h"
+#include "ninfer/model/audio_synthesizer.h"
 #include "ninfer/net/http.h"
+#include "ninfer/net/websocket.h"
 #include "ninfer/protocol/types.h"
 
 #include <algorithm>
@@ -18,6 +20,34 @@
 #include <thread>
 
 namespace ninfer::serve {
+
+struct VoiceCloneFeatures {
+    std::vector<std::int32_t> prompt_tokens;
+    // Column-major FP32 [80, 2 * prompt_tokens.size()].
+    std::vector<float> prompt_mels_80_by_t;
+    // FP32 [192] speaker embedding.
+    std::vector<float> spk_emb_192;
+};
+
+struct DuplexTokenConfig {
+    TokenId unit_start             = -1;
+    TokenId unit_end               = -1;
+    TokenId user_video_slot_start  = -1;
+    TokenId user_video_slot_end    = -1;
+    TokenId user_audio_slot_start  = -1;
+    TokenId user_audio_slot_end    = -1;
+    TokenId ai_spoken_slot_start   = -1;
+    TokenId ai_spoken_slot_end     = -1;
+    TokenId listen_token_id        = -1;
+    TokenId speak_token_id         = -1;
+    TokenId chunk_eos_token_id     = -1;
+    TokenId chunk_tts_eos_token_id = -1;
+    TokenId turn_eos_token_id      = -1;
+
+    [[nodiscard]] bool available() const noexcept {
+        return unit_start >= 0 && unit_end >= 0 && listen_token_id >= 0 && speak_token_id >= 0;
+    }
+};
 
 struct ServingConfig {
     std::string instance_id               = "serve-0";
@@ -53,6 +83,15 @@ struct ServingConfig {
     std::function<void(const protocol::CanonicalRequest&, frontend::PreparedPrompt&,
                        engine::RequestSpec&)>
         multimodal_hook{};
+    // Optional L2 native speech synthesizer (populated by GPU serving binary; null in router).
+    model::AudioSynthesizer* audio_synthesizer = nullptr;
+    TokenId tts_bos_token_id                   = -1;
+    TokenId tts_eos_token_id                   = -1;
+    DuplexTokenConfig duplex_tokens{};
+    // Optional pure-CPU voice-clone extractor hook (populated by GPU serving binary; null in router).
+    std::function<VoiceCloneFeatures(std::span<const std::uint8_t> audio_bytes,
+                                     std::string_view format)>
+        voice_extract_hook{};
     // Periodic SSE comment heartbeat while admitted prefill awaits first token (0 = disabled).
     std::uint32_t sse_heartbeat_interval_ms = 15000;
     // Aggregate live host vision staging cap across concurrent requests (0 = unlimited).
