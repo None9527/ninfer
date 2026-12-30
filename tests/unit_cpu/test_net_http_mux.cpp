@@ -1,5 +1,6 @@
 #include "ninfer/net/http.h"
 #include "ninfer/net/mux.h"
+#include "ninfer/net/websocket.h"
 
 #include <doctest.h>
 
@@ -555,5 +556,109 @@ TEST_CASE("Mux reconnects release closed session ownership on both sides") {
         REQUIRE(done.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
         CHECK(released.expired());
     }
+    server.stop();
+}
+
+TEST_CASE("RFC 6455 WebSocket handshake, masked text, fragmentation, ping/pong, and close") {
+    CHECK(compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ==") ==
+          "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    HttpServerConfig cfg;
+    cfg.port       = 0;
+    cfg.io_threads = 2;
+
+    std::string upgrade_path;
+    std::mutex mu;
+    HttpServer server(
+        cfg, {}, {},
+        [&](HttpRequest req, std::shared_ptr<WebSocketSession> ws) {
+            {
+                std::lock_guard lk(mu);
+                upgrade_path = req.path;
+            }
+            ws->set_callbacks(
+                [ws](WsMessage msg) {
+                    if (msg.opcode == WsOpcode::Text) {
+                        (void)ws->send_text("echo:" + msg.data);
+                    } else if (msg.opcode == WsOpcode::Binary) {
+                        (void)ws->send_binary(msg.data);
+                    }
+                },
+                [](std::string) {});
+            ws->start();
+        });
+    server.start();
+
+    auto make_client_frame = [](std::uint8_t b0, std::string_view payload) {
+        std::string f;
+        f.push_back(static_cast<char>(b0));
+        if (payload.size() < 126U) {
+            f.push_back(static_cast<char>(0x80U | payload.size()));
+        } else {
+            f.push_back(static_cast<char>(0x80U | 126U));
+            f.push_back(static_cast<char>((payload.size() >> 8U) & 0xFFU));
+            f.push_back(static_cast<char>(payload.size() & 0xFFU));
+        }
+        const std::array<std::uint8_t, 4> mask{0x37U, 0xFAU, 0x21U, 0x3DU};
+        for (auto m : mask) f.push_back(static_cast<char>(m));
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            f.push_back(static_cast<char>(static_cast<std::uint8_t>(payload[i]) ^ mask[i & 3U]));
+        }
+        return f;
+    };
+
+    const int fd = dial_loopback(server.port());
+    write_all(fd, "GET /v1/realtime?model=minicpm-o-5.5 HTTP/1.1\r\n"
+                  "Host: localhost\r\n"
+                  "Upgrade: websocket\r\n"
+                  "Connection: Upgrade\r\n"
+                  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                  "Sec-WebSocket-Version: 13\r\n"
+                  "Sec-WebSocket-Protocol: realtime, openai-beta.realtime-v1\r\n\r\n");
+
+    std::string rx;
+    auto read_until = [&](std::size_t min_bytes) {
+        char buf[4096];
+        while (rx.size() < min_bytes) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            REQUIRE(n > 0);
+            rx.append(buf, static_cast<std::size_t>(n));
+        }
+    };
+    while (rx.find("\r\n\r\n") == std::string::npos) { read_until(rx.size() + 1U); }
+    const std::size_t hdr_end = rx.find("\r\n\r\n") + 4U;
+    const std::string hdr     = rx.substr(0, hdr_end);
+    rx.erase(0, hdr_end);
+    CHECK(hdr.find("101 Switching Protocols") != std::string::npos);
+    CHECK(hdr.find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != std::string::npos);
+    CHECK(hdr.find("Sec-WebSocket-Protocol: realtime") != std::string::npos);
+
+    write_all(fd, make_client_frame(0x89U, "hi"));
+    write_all(fd, make_client_frame(0x01U, "hel"));
+    write_all(fd, make_client_frame(0x80U, "lo"));
+    write_all(fd, make_client_frame(0x88U, std::string_view("\x03\xe8", 2)));
+
+    auto read_frame = [&]() -> std::pair<std::uint8_t, std::string> {
+        read_until(2U);
+        const std::uint8_t b0 = static_cast<std::uint8_t>(rx[0]);
+        const std::size_t len = static_cast<std::uint8_t>(rx[1]) & 0x7FU;
+        read_until(2U + len);
+        std::string payload = rx.substr(2U, len);
+        rx.erase(0, 2U + len);
+        return {b0, std::move(payload)};
+    };
+
+    const auto [p_op, p_dat] = read_frame();
+    CHECK(p_op == 0x8AU);
+    CHECK(p_dat == "hi");
+
+    const auto [t_op, t_dat] = read_frame();
+    CHECK(t_op == 0x81U);
+    CHECK(t_dat == "echo:hello");
+
+    const auto [c_op, c_dat] = read_frame();
+    CHECK(c_op == 0x88U);
+    ::close(fd);
+    CHECK(upgrade_path == "/v1/realtime");
     server.stop();
 }
