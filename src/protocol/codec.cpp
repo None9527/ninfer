@@ -855,19 +855,7 @@ static bool requires_exact_swa(Val root) {
                .value_or(false);
 }
 
-CanonicalRequest parse_openai_chat_request(std::string_view body) {
-    const Doc doc = parse_json_object(body);
-    const Val r   = doc.root();
-
-    CanonicalRequest req;
-    req.require_exact_swa = requires_exact_swa(r);
-    req.api    = ApiFormat::OpenAiChat;
-    req.model  = std::string(r.find("model").try_string().value_or(""));
-    req.stream = r.find("stream").try_bool().value_or(false);
-    require_single_choice(r);
-    if (const Val so = r.find("stream_options"); so.is_object()) {
-        req.include_usage = so.find("include_usage").try_bool().value_or(false);
-    }
+void parse_audio_output_options(Val r, CanonicalRequest& req) {
     bool has_modalities = false;
     if (const Val mods = r.find("modalities"); mods.valid() && !mods.is_null()) {
         has_modalities = true;
@@ -887,9 +875,7 @@ CanonicalRequest parse_openai_chat_request(std::string_view body) {
         }
     }
     if (const Val aud = r.find("audio"); aud.valid() && !aud.is_null()) {
-        if (!aud.is_object()) {
-            bad_request("audio must be an object", "/audio");
-        }
+        if (!aud.is_object()) { bad_request("audio must be an object", "/audio"); }
         if (const Val v = aud.find("voice"); v.valid() && !v.is_null()) {
             if (!v.is_string()) { bad_request("audio.voice must be a string", "/audio/voice"); }
             req.audio_output.voice = std::string(v.as_string());
@@ -903,8 +889,42 @@ CanonicalRequest parse_openai_chat_request(std::string_view body) {
             }
             req.audio_output.format = std::string(fmt);
         }
+        if (const Val ref = aud.find("reference_audio"); ref.valid() && !ref.is_null()) {
+            if (ref.is_string()) {
+                req.audio_output.reference_audio_base64 = std::string(ref.as_string());
+            } else if (ref.is_object()) {
+                const auto dat = ref.find("data").try_string();
+                if (!dat || dat->empty()) {
+                    bad_request("audio.reference_audio.data must be a non-empty base64 string",
+                                "/audio/reference_audio/data");
+                }
+                req.audio_output.reference_audio_base64 = std::string(*dat);
+                if (const auto rfmt = ref.find("format").try_string(); rfmt && !rfmt->empty()) {
+                    req.audio_output.reference_audio_format = std::string(*rfmt);
+                }
+            } else {
+                bad_request("audio.reference_audio must be a base64 string or {data, format} object",
+                            "/audio/reference_audio");
+            }
+        }
         if (!has_modalities) { req.audio_output.enabled = true; }
     }
+}
+
+CanonicalRequest parse_openai_chat_request(std::string_view body) {
+    const Doc doc = parse_json_object(body);
+    const Val r   = doc.root();
+
+    CanonicalRequest req;
+    req.require_exact_swa = requires_exact_swa(r);
+    req.api    = ApiFormat::OpenAiChat;
+    req.model  = std::string(r.find("model").try_string().value_or(""));
+    req.stream = r.find("stream").try_bool().value_or(false);
+    require_single_choice(r);
+    if (const Val so = r.find("stream_options"); so.is_object()) {
+        req.include_usage = so.find("include_usage").try_bool().value_or(false);
+    }
+    parse_audio_output_options(r, req);
     parse_template_and_thinking_options(r, req, /*responses_mode=*/false);
 
     const Val msgs = r.find("messages");
@@ -1065,6 +1085,18 @@ void parse_response_content(Val item, json::MutDoc& canonical, ChatMessage& turn
                 else if (!detail.is_string())
                     bad_request("image detail must be a string", "/input");
             }
+        } else if (kind == "input_audio") {
+            if (turn.role != "user") bad_request("invalid media role", "/input");
+            const auto ia = part.find("input_audio");
+            const auto src = ia.is_object() ? ia : part;
+            const auto data = src.find("data").try_string();
+            if (!data || data->empty()) bad_request("missing input_audio data", "/input");
+            const auto fmt = src.find("format").try_string().value_or("wav");
+            const std::string uri =
+                data->starts_with("data:")
+                    ? std::string(*data)
+                    : ("data:audio/" + std::string(fmt) + ";base64," + std::string(*data));
+            append_media_part(turn, "audio", uri);
         } else {
             bad_request("unsupported input content type: " + std::string(kind), "/input");
         }
@@ -1191,6 +1223,7 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
     req.model          = std::string(r.find("model").try_string().value_or(""));
     req.stream         = r.find("stream").try_bool().value_or(false);
     req.store_response = r.find("store").try_bool().value_or(true);
+    parse_audio_output_options(r, req);
     parse_template_and_thinking_options(r, req, /*responses_mode=*/true);
 
     if (const auto inst = r.find("instructions").try_string()) req.instructions = *inst;
@@ -2178,6 +2211,22 @@ void detail::ResponseEnvelope::write(Writer& w, std::string_view phase) const {
                 break;
             }
         }
+    }
+    if (!in_progress && !error && comp.audio.has_value()) {
+        w.begin_obj();
+        w.key("id");
+        w.val_str(comp.audio->id);
+        w.key("type");
+        w.val_str("output_audio");
+        w.key("status");
+        w.val_str("completed");
+        w.key("data");
+        w.val_str(comp.audio->data_base64);
+        w.key("transcript");
+        w.val_str(comp.audio->transcript);
+        w.key("expires_at");
+        w.val_i64(comp.audio->expires_at);
+        w.end_obj();
     }
     w.end_arr();
     w.key("usage");

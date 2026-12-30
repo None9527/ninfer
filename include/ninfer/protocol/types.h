@@ -140,6 +140,9 @@ struct AudioOutputConfig {
     bool enabled = false;
     std::string voice{};
     std::string format = "wav"; // "wav" | "pcm16"
+    // Optional inline base64 reference audio (WAV/MP3/etc.) for zero-shot voice cloning.
+    std::string reference_audio_base64{};
+    std::string reference_audio_format = "wav";
 };
 
 struct AudioOutputPayload {

@@ -284,6 +284,18 @@ void SseStreamEmitter::emit_delta(std::string& out, const CanonicalStreamDelta& 
         if (!delta.content_delta.empty())
             emit_response_text(out, ItemKind::Message, delta.content_delta);
         if (delta.tool_delta) emit_response_tool(out, *delta.tool_delta);
+        if (delta.audio_delta && !delta.audio_delta->data_base64.empty()) {
+            const auto& ad = *delta.audio_delta;
+            emit_response_event(out, "response.output_audio.delta", resp_output_.size(),
+                                [&](Writer& w) {
+                                    w.key("item_id");
+                                    w.val_str(ad.id);
+                                    w.key("response_id");
+                                    w.val_str(response_id_);
+                                    w.key("delta");
+                                    w.val_str(ad.data_base64);
+                                });
+        }
         break;
     case ApiFormat::AnthropicMessages:
         if (!delta.reasoning_delta.empty()) {
