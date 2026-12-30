@@ -11,6 +11,7 @@ ninfer_assert_no_compile_dependency(ninfer_mux_wire
 
 add_library(ninfer_serve STATIC
   server.cpp
+  realtime_session.cpp
 )
 target_link_libraries(ninfer_serve
   PUBLIC ninfer_base ninfer_mux_wire ninfer_net ninfer_protocol ninfer_frontends ninfer_engine

@@ -143,6 +143,7 @@ public:
                             o.generated_tokens.push_back(256); // EOS
                             o.hit_eos = true;
                         }
+                        if (w.capture_hidden_state) { o.input_hidden_bf16.assign(8U, 0x3F80U); }
                         so.outputs.push_back(std::move(o));
                     }
                 }
@@ -4662,4 +4663,284 @@ TEST_CASE("Router prunes retired worker KV ABIs across rolling upgrades so live 
     router.stop();
     w_cold->stop();
     w_warm->stop();
+}
+
+TEST_CASE("E2E: Streaming PCM16 TTS, Voice Registry, WS /v1/realtime, and WS /v1/duplex") {
+    class MockAudioSynthesizer final : public model::AudioSynthesizer {
+    public:
+        MockAudioSynthesizer() {
+            voices_.emplace("zh", model::VoiceDescriptor{"zh", true, 64});
+            voices_.emplace("en", model::VoiceDescriptor{"en", true, 64});
+        }
+
+        std::vector<std::string> available_voices() const override {
+            std::lock_guard lk(mu_);
+            std::vector<std::string> out;
+            for (const auto& [k, _] : voices_) out.push_back(k);
+            return out;
+        }
+        std::vector<model::VoiceDescriptor> list_voices() const override {
+            std::lock_guard lk(mu_);
+            std::vector<model::VoiceDescriptor> out;
+            for (const auto& [_, v] : voices_) out.push_back(v);
+            return out;
+        }
+        std::string default_voice() const override { return "zh"; }
+        std::size_t device_weight_bytes() const noexcept override { return 0; }
+
+        model::SpeechSynthesisResult
+        synthesize(const model::SpeechSynthesisRequest& req) override {
+            last_voice_ = req.voice;
+            model::SpeechSynthesisResult r{};
+            r.audio_bytes.assign(64U, 0x11U);
+            r.speech_token_count = static_cast<std::uint32_t>(req.text_tokens.size());
+            return r;
+        }
+
+        std::unique_ptr<model::SpeechSynthesisSession>
+        create_stream(const model::SpeechStreamOptions& opts) override {
+            last_voice_ = opts.voice;
+            class Session final : public model::SpeechSynthesisSession {
+            public:
+                model::SpeechChunkOutput push_text_chunk(std::span<const TokenId> toks,
+                                                         std::span<const std::uint16_t>,
+                                                         bool end_of_turn) override {
+                    model::SpeechChunkOutput o{};
+                    o.is_final           = end_of_turn;
+                    o.speech_token_count = static_cast<std::uint32_t>(toks.size());
+                    if (!toks.empty() || end_of_turn) { o.pcm16_bytes.assign(32U, 0x22U); }
+                    return o;
+                }
+                void reset_turn() override {}
+                void set_voice(std::string) override {}
+            };
+            return std::make_unique<Session>();
+        }
+
+        void register_voice(std::string name, std::span<const std::int32_t> prompt_tokens,
+                            std::span<const float>, std::span<const float>) override {
+            std::lock_guard lk(mu_);
+            voices_[name] = model::VoiceDescriptor{
+                name, false, static_cast<std::uint32_t>(prompt_tokens.size())};
+        }
+
+        bool remove_voice(std::string_view name) override {
+            std::lock_guard lk(mu_);
+            const auto it = voices_.find(std::string(name));
+            if (it == voices_.end() || it->second.embedded) { return false; }
+            voices_.erase(it);
+            return true;
+        }
+
+        std::string last_voice() const {
+            std::lock_guard lk(mu_);
+            return last_voice_;
+        }
+
+    private:
+        mutable std::mutex mu_;
+        std::map<std::string, model::VoiceDescriptor> voices_;
+        std::string last_voice_;
+    };
+
+    // Tiny RFC 6455 test client helpers for loopback WS testing.
+    auto ws_connect = [](std::uint16_t port, std::string_view path,
+                         std::string_view proto = "") -> int {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port   = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        REQUIRE(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        std::string req = "GET " + std::string(path) +
+                          " HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+                          "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                          "Sec-WebSocket-Version: 13\r\n";
+        if (!proto.empty()) { req += "Sec-WebSocket-Protocol: " + std::string(proto) + "\r\n"; }
+        req += "\r\n";
+        write_all(fd, req);
+        std::string resp;
+        char ch = 0;
+        while (resp.find("\r\n\r\n") == std::string::npos) {
+            REQUIRE(::recv(fd, &ch, 1, 0) == 1);
+            resp.push_back(ch);
+        }
+        REQUIRE(resp.find("101 Switching Protocols") != std::string::npos);
+        if (!proto.empty()) {
+            CHECK(resp.find("Sec-WebSocket-Protocol: realtime") != std::string::npos);
+        }
+        return fd;
+    };
+
+    auto ws_send_text = [](int fd, std::string_view payload) {
+        std::string frame;
+        frame.push_back(static_cast<char>(0x81U));
+        if (payload.size() < 126U) {
+            frame.push_back(static_cast<char>(0x80U | payload.size()));
+        } else {
+            frame.push_back(static_cast<char>(0x80U | 126U));
+            frame.push_back(static_cast<char>((payload.size() >> 8U) & 0xFFU));
+            frame.push_back(static_cast<char>(payload.size() & 0xFFU));
+        }
+        const std::uint8_t mask[4] = {0x12, 0x34, 0x56, 0x78};
+        for (int i = 0; i < 4; ++i) frame.push_back(static_cast<char>(mask[i]));
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            frame.push_back(static_cast<char>(static_cast<std::uint8_t>(payload[i]) ^ mask[i & 3U]));
+        }
+        write_all(fd, frame);
+    };
+
+    auto ws_recv_text = [](int fd) -> std::string {
+        auto read_n = [&](std::uint8_t* dst, std::size_t n) {
+            std::size_t got = 0;
+            while (got < n) {
+                pollfd pfd{fd, POLLIN, 0};
+                REQUIRE(::poll(&pfd, 1, 3000) == 1);
+                const ssize_t r = ::recv(fd, dst + got, n - got, 0);
+                REQUIRE(r > 0);
+                got += static_cast<std::size_t>(r);
+            }
+        };
+        std::uint8_t hdr[2]{};
+        read_n(hdr, 2);
+        std::uint64_t len = hdr[1] & 0x7FU;
+        if (len == 126U) {
+            std::uint8_t ext[2]{};
+            read_n(ext, 2);
+            len = (static_cast<std::uint64_t>(ext[0]) << 8U) | ext[1];
+        } else if (len == 127U) {
+            std::uint8_t ext[8]{};
+            read_n(ext, 8);
+            len = 0;
+            for (int i = 0; i < 8; ++i) len = (len << 8U) | ext[i];
+        }
+        std::string payload(static_cast<std::size_t>(len), '\0');
+        if (len > 0) read_n(reinterpret_cast<std::uint8_t*>(payload.data()), static_cast<std::size_t>(len));
+        return payload;
+    };
+
+    MockAudioSynthesizer mock_synth;
+    ScriptedCpuBackend backend("Hello from realtime audio stream.");
+
+    auto scfg = make_serve_cfg("rt-omni", 99, ServingRole::Unified, "minicpm-rt");
+    scfg.audio_synthesizer  = &mock_synth;
+    scfg.duplex_tokens.unit_start      = 10;
+    scfg.duplex_tokens.unit_end        = 11;
+    scfg.duplex_tokens.listen_token_id = 12;
+    scfg.duplex_tokens.speak_token_id  = 13;
+    scfg.voice_extract_hook = [](std::span<const std::uint8_t>, std::string_view) {
+        serve::VoiceCloneFeatures f{};
+        f.prompt_tokens = {1, 2, 3, 4};
+        f.prompt_mels_80_by_t.assign(80U * 8U, 0.25F);
+        f.spk_emb_192.assign(192U, 0.5F);
+        return f;
+    };
+
+    frontend::TextFrontendConfig fcfg;
+    fcfg.model_id                          = "minicpm-rt";
+    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
+    serve::ServingRuntime srv(scfg, backend,
+                              frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+    srv.start();
+
+    // 1. Voice registry REST lifecycle
+    {
+        const auto r_list = http_call(srv.port(), "GET", "/v1/audio/voices");
+        REQUIRE(r_list.status == 200);
+        CHECK(r_list.body.find(R"("voice_cloning_enabled":true)") != std::string::npos);
+        CHECK(r_list.body.find(R"("id":"zh")") != std::string::npos);
+
+        const auto r_reg = http_call(
+            srv.port(), "POST", "/v1/audio/voices",
+            R"({"name":"custom_1","reference_audio":"UklGRg==","format":"wav"})");
+        REQUIRE(r_reg.status == 200);
+        CHECK(r_reg.body.find(R"("id":"custom_1")") != std::string::npos);
+
+        // Cannot delete embedded voice
+        const auto r_del_emb = http_call(srv.port(), "DELETE", "/v1/audio/voices/zh");
+        CHECK(r_del_emb.status == 400);
+
+        // Can delete dynamically registered voice
+        const auto r_del = http_call(srv.port(), "DELETE", "/v1/audio/voices/custom_1");
+        REQUIRE(r_del.status == 200);
+        CHECK(r_del.body.find(R"("deleted":true)") != std::string::npos);
+    }
+
+    // 2. Streaming chunked SSE PCM16 with inline reference_audio voice cloning
+    {
+        const auto r_sse = http_call(
+            srv.port(), "POST", "/v1/chat/completions",
+            R"({"model":"minicpm-rt","stream":true,"modalities":["text","audio"],)"
+            R"("audio":{"voice":"auto","format":"pcm16","reference_audio":"UklGRg=="},)"
+            R"("messages":[{"role":"user","content":"Hi"}],"max_tokens":40})");
+        REQUIRE(r_sse.status == 200);
+        // Should emit multiple incremental delta.audio frames before [DONE]!
+        std::size_t audio_delta_count = 0;
+        std::size_t pos               = 0;
+        while ((pos = r_sse.body.find(R"("audio":{"id":)", pos)) != std::string::npos) {
+            ++audio_delta_count;
+            pos += 10U;
+        }
+        CHECK(audio_delta_count >= 2U);
+        CHECK(mock_synth.last_voice().starts_with("clone_"));
+    }
+
+    // 3. OpenAI WS /v1/realtime end-to-end
+    {
+        const int fd = ws_connect(srv.port(), "/v1/realtime", "realtime, openai-insecure-api-key.test");
+        const auto ev_created = ws_recv_text(fd);
+        CHECK(ev_created.find(R"("type":"session.created")") != std::string::npos);
+
+        ws_send_text(fd, R"({"type":"session.update","session":{"modalities":["text","audio"],"voice":"en"}})");
+        const auto ev_updated = ws_recv_text(fd);
+        CHECK(ev_updated.find(R"("type":"session.updated")") != std::string::npos);
+
+        ws_send_text(fd, R"({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"Say hello"}]}})");
+        const auto ev_item = ws_recv_text(fd);
+        CHECK(ev_item.find(R"("type":"conversation.item.created")") != std::string::npos);
+
+        ws_send_text(fd, R"({"type":"response.create","response":{"modalities":["text","audio"]}})");
+        bool saw_audio_delta = false;
+        bool saw_text_delta  = false;
+        bool saw_done        = false;
+        for (int i = 0; i < 64 && !saw_done; ++i) {
+            const auto ev = ws_recv_text(fd);
+            if (ev.find(R"("type":"response.audio.delta")") != std::string::npos) saw_audio_delta = true;
+            if (ev.find(R"("type":"response.audio_transcript.delta")") != std::string::npos) saw_text_delta = true;
+            if (ev.find(R"("type":"response.done")") != std::string::npos) saw_done = true;
+        }
+        CHECK(saw_text_delta);
+        CHECK(saw_audio_delta);
+        CHECK(saw_done);
+        ::close(fd);
+    }
+
+    // 4. Native MiniCPM-o WS /v1/duplex end-to-end
+    {
+        const int fd = ws_connect(srv.port(), "/v1/duplex");
+        const auto ev_conn = ws_recv_text(fd);
+        CHECK(ev_conn.find(R"("type":"duplex.connected")") != std::string::npos);
+
+        ws_send_text(fd, R"({"type":"duplex.prepare","voice":"en","generate_audio":true,"system_prompt":"Test duplex"})");
+        const auto ev_ready = ws_recv_text(fd);
+        CHECK(ev_ready.find(R"("type":"duplex.ready")") != std::string::npos);
+
+        ws_send_text(fd, R"({"type":"duplex.unit","text":"Hello duplex"})");
+        const auto ev_unit = ws_recv_text(fd);
+        CHECK(ev_unit.find(R"("type":"duplex.unit_result")") != std::string::npos);
+        CHECK(ev_unit.find(R"("action":"speak")") != std::string::npos);
+        CHECK(ev_unit.find(R"("audio_pcm16_b64":")") != std::string::npos);
+
+        ws_send_text(fd, R"({"type":"duplex.tool_result","call_id":"c1","output":"ok"})");
+        const auto ev_tool = ws_recv_text(fd);
+        CHECK(ev_tool.find(R"("type":"duplex.tool_result_ack")") != std::string::npos);
+
+        ws_send_text(fd, R"({"type":"duplex.interrupt"})");
+        const auto ev_int = ws_recv_text(fd);
+        CHECK(ev_int.find(R"("type":"duplex.interrupted")") != std::string::npos);
+        ::close(fd);
+    }
+
+    srv.stop();
 }

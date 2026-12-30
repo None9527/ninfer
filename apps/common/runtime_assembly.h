@@ -116,6 +116,7 @@ struct ServeLaunchConfig {
     EngineRuntimeOverrides engine_overrides{};
     FrontendRuntimeOptions frontend_options{};
     std::string family_override;
+    std::string voice_assets_dir;
     std::string log_level  = "info";
     std::string log_format = "pretty";
     bool step_timing       = false;

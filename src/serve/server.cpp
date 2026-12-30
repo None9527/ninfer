@@ -1,5 +1,7 @@
 #include "ninfer/serve/server.h"
+#include "realtime_session.h"
 #include "ninfer/version.h"
+#include "ninfer/hash.h"
 #include "ninfer/obs/format_pretty.h"
 #include "ninfer/obs/json_codec.h"
 #include "ninfer/obs/prometheus.h"
@@ -20,9 +22,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -35,6 +39,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -247,65 +252,12 @@ std::string role_name(ServingRole r) {
     return "unified";
 }
 
-std::string encode_base64(std::span<const std::uint8_t> data) {
-    static constexpr char kTable[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((data.size() + 2U) / 3U) * 4U);
-    std::size_t i = 0;
-    while (i + 3U <= data.size()) {
-        const std::uint32_t v = (static_cast<std::uint32_t>(data[i]) << 16U) |
-                                (static_cast<std::uint32_t>(data[i + 1U]) << 8U) |
-                                static_cast<std::uint32_t>(data[i + 2U]);
-        out.push_back(kTable[(v >> 18U) & 0x3FU]);
-        out.push_back(kTable[(v >> 12U) & 0x3FU]);
-        out.push_back(kTable[(v >> 6U) & 0x3FU]);
-        out.push_back(kTable[v & 0x3FU]);
-        i += 3U;
+bool is_valid_voice_name(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 64U) { return false; }
+    for (const unsigned char ch : name) {
+        if (!std::isalnum(ch) && ch != '_' && ch != '-' && ch != '.') { return false; }
     }
-    const std::size_t rem = data.size() - i;
-    if (rem == 1U) {
-        const std::uint32_t v = static_cast<std::uint32_t>(data[i]) << 16U;
-        out.push_back(kTable[(v >> 18U) & 0x3FU]);
-        out.push_back(kTable[(v >> 12U) & 0x3FU]);
-        out.push_back('=');
-        out.push_back('=');
-    } else if (rem == 2U) {
-        const std::uint32_t v = (static_cast<std::uint32_t>(data[i]) << 16U) |
-                                (static_cast<std::uint32_t>(data[i + 1U]) << 8U);
-        out.push_back(kTable[(v >> 18U) & 0x3FU]);
-        out.push_back(kTable[(v >> 12U) & 0x3FU]);
-        out.push_back(kTable[(v >> 6U) & 0x3FU]);
-        out.push_back('=');
-    }
-    return out;
-}
-
-bool has_non_ascii(std::string_view s) noexcept {
-    for (const unsigned char ch : s) {
-        if (ch >= 0x80U) { return true; }
-    }
-    return false;
-}
-
-std::string resolve_audio_voice(const model::AudioSynthesizer& synth, std::string_view requested,
-                                std::string_view transcript) {
-    const auto voices = synth.available_voices();
-    if (voices.empty()) { return synth.default_voice(); }
-    if (!requested.empty() && requested != "auto") {
-        if (std::ranges::find(voices, requested) != voices.end()) {
-            return std::string(requested);
-        }
-        static constexpr std::array<std::string_view, 10> kOpenAiAliases{
-            "alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"};
-        if (std::ranges::find(kOpenAiAliases, requested) == kOpenAiAliases.end()) {
-            throw RequestError(RequestErrorKind::InvalidRequest,
-                               "unknown audio.voice: " + std::string(requested), "/audio/voice");
-        }
-    }
-    const std::string_view preferred = has_non_ascii(transcript) ? "zh" : "en";
-    if (std::ranges::find(voices, preferred) != voices.end()) { return std::string(preferred); }
-    return synth.default_voice();
+    return true;
 }
 
 } // namespace
@@ -342,6 +294,22 @@ struct ServeStepObserver final : public engine::StepObserver {
 
 struct ServingRuntime::Impl {
     // Direct HTTP session driven strictly on delivery_thread (zero blocking of frontend/RT threads).
+    struct TtsStreamState {
+        struct ChunkJob {
+            std::vector<TokenId> tokens;
+            std::vector<std::uint16_t> hidden;
+            std::string transcript_hint;
+            bool is_final = false;
+        };
+        std::mutex mu;
+        std::unique_ptr<model::SpeechSynthesisSession> session;
+        std::deque<ChunkJob> queue;
+        bool worker_running = false;
+        bool voice_resolved = false;
+        std::atomic<bool> cancelled{false};
+        std::shared_ptr<protocol::CanonicalCompletion> final_comp;
+    };
+
     struct DirectRequestSession {
         model::RequestId req_id = 0;
         protocol::CanonicalRequest creq;
@@ -369,11 +337,13 @@ struct ServingRuntime::Impl {
         bool engine_done                    = false;
         // Native TTS hidden-state capture aligned with generated spoken tokens.
         bool capture_tts                    = false;
+        bool stream_chunked_tts             = false;
         bool in_tts_region                  = false;
         bool tts_region_done                = false;
         TokenId pending_tts_token           = -1;
         std::vector<TokenId> tts_tokens;
         std::vector<std::uint16_t> tts_hidden_bf16;
+        std::shared_ptr<TtsStreamState> tts_stream;
 
         DirectRequestSession(model::RequestId id, protocol::CanonicalRequest req, std::string rid,
                              std::int64_t ts, std::uint32_t pt, std::uint64_t recv_ns,
@@ -384,8 +354,11 @@ struct ServingRuntime::Impl {
               prompt_tokens(pt), stream(std::move(st)), decoder(std::move(dec)),
               emitter(creq.api, resp_id, creq.model, created_ts, creq.include_usage),
               thdrs(std::move(hdrs)), received_ns(recv_ns), return_metrics(want_metrics),
-              capture_tts(cap_tts), in_tts_region(start_in_tts) {
+              capture_tts(cap_tts),
+              stream_chunked_tts(cap_tts && creq.stream && creq.audio_output.format == "pcm16"),
+              in_tts_region(start_in_tts) {
             emitter.set_response_context(creq);
+            if (stream_chunked_tts) { tts_stream = std::make_shared<TtsStreamState>(); }
         }
     };
 
@@ -416,10 +389,17 @@ struct ServingRuntime::Impl {
         std::uint32_t cached_prompt_tokens = 0;
     };
 
+    struct WsRequestEntry {
+        detail::RealtimeHost::DeltaCallback on_delta;
+        detail::RealtimeHost::ErrorCallback on_error;
+    };
+
     struct DeliveryItem {
         enum class Kind : std::uint8_t {
             RegisterDirect,
             RegisterMux,
+            RegisterWs,
+            UnregisterWs,
             UpdateMuxPrompt,
             UnregisterMux,
             EngineDeltas,
@@ -435,6 +415,8 @@ struct ServingRuntime::Impl {
         std::uint64_t sess_id   = 0;
         std::shared_ptr<DirectRequestSession> direct_sess;
         std::shared_ptr<MuxRequestSession> mux_sess;
+        detail::RealtimeHost::DeltaCallback ws_on_delta;
+        detail::RealtimeHost::ErrorCallback ws_on_error;
         std::vector<TokenId> prompt_tokens;
         std::vector<context::MultimodalTag> mm_tags;
         std::vector<engine::RequestDeltaEvent> deltas;
@@ -528,8 +510,14 @@ struct ServingRuntime::Impl {
     // Owned exclusively by delivery_thread!
     FlatMap<model::RequestId, std::shared_ptr<DirectRequestSession>> direct_sessions;
     FlatMap<model::RequestId, std::shared_ptr<MuxRequestSession>> mux_requests;
+    FlatMap<model::RequestId, WsRequestEntry> ws_requests;
     std::uint64_t last_telemetry_push_ns = 0;
     FlatMap<std::uint64_t, router::PrefillDispatch> prefill_acks;
+
+    std::mutex voice_clone_mu;
+    std::mutex ws_cancel_mu;
+    std::unordered_set<model::RequestId> ws_cancelled_ids;
+    std::unique_ptr<detail::RealtimeHost> realtime_host;
 
     static engine::EngineRuntimeConfig make_rt_config(const ServingConfig& cfg) {
         engine::EngineRuntimeConfig rc;
@@ -788,12 +776,63 @@ struct ServingRuntime::Impl {
                 push_delivery(std::move(item));
             });
 
+        class ServerRealtimeHost final : public detail::RealtimeHost {
+        public:
+            explicit ServerRealtimeHost(Impl& owner) noexcept : owner_(owner) {}
+
+            const ServingConfig& config() const noexcept override { return owner_.config; }
+            const frontend::TextFrontend& frontend() const noexcept override {
+                return *owner_.frontend;
+            }
+
+            model::RequestId submit_realtime_turn(protocol::CanonicalRequest creq,
+                                                  DeltaCallback on_delta,
+                                                  ErrorCallback on_error) override {
+                return owner_.submit_ws_realtime_turn(std::move(creq), std::move(on_delta),
+                                                      std::move(on_error));
+            }
+
+            model::RequestId submit_duplex_unit(frontend::PreparedPrompt prepared,
+                                                model::SamplingConfig sampling,
+                                                std::uint32_t max_output_tokens,
+                                                bool capture_hidden, DeltaCallback on_delta,
+                                                ErrorCallback on_error) override {
+                return owner_.submit_ws_duplex_unit(std::move(prepared), std::move(sampling),
+                                                    max_output_tokens, capture_hidden,
+                                                    std::move(on_delta), std::move(on_error));
+            }
+
+            void cancel_request_id(model::RequestId req_id) override {
+                owner_.cancel_ws_request(req_id);
+            }
+
+            bool enqueue_work(std::function<void()> fn) override {
+                TaskPool::Task t = std::move(fn);
+                return owner_.frontend_pool.try_enqueue(t) == EnqueueResult::Accepted;
+            }
+
+            std::string resolve_or_clone_voice(std::string_view requested_voice,
+                                               std::string_view ref_audio_b64,
+                                               std::string_view ref_audio_fmt,
+                                               std::string_view transcript_hint) override {
+                return owner_.resolve_or_clone_voice(requested_voice, ref_audio_b64, ref_audio_fmt,
+                                                     transcript_hint);
+            }
+
+        private:
+            Impl& owner_;
+        };
+        realtime_host = std::make_unique<ServerRealtimeHost>(*this);
+
         http = std::make_unique<net::HttpServer>(
             config.http,
             [this](net::HttpRequest req, std::shared_ptr<net::ResponseStream> stream) {
                 handle_http(std::move(req), std::move(stream));
             },
-            [this](std::shared_ptr<net::MuxSession> sess) { handle_mux_upgrade(std::move(sess)); });
+            [this](std::shared_ptr<net::MuxSession> sess) { handle_mux_upgrade(std::move(sess)); },
+            [this](net::HttpRequest req, std::shared_ptr<net::WebSocketSession> ws) {
+                handle_ws_upgrade(std::move(req), std::move(ws));
+            });
     }
 
     void push_delivery(DeliveryItem item) {
@@ -1546,6 +1585,7 @@ struct ServingRuntime::Impl {
         const auto it = direct_sessions.find(rid);
         if (it == direct_sessions.end()) return;
         const auto sess = it->second;
+        if (sess->tts_stream) { sess->tts_stream->cancelled.store(true, std::memory_order_release); }
         direct_sessions.erase(it);
         if (!delivered) {
             cancel_request(rid, sess->received_ns);
@@ -1693,6 +1733,135 @@ struct ServingRuntime::Impl {
         finish_direct_session(sess->req_id, sent);
     }
 
+    void enqueue_streaming_tts_chunk(const std::shared_ptr<DirectRequestSession>& sess,
+                                     bool is_final,
+                                     std::shared_ptr<protocol::CanonicalCompletion> final_comp = {}) {
+        if (!sess->tts_stream || config.audio_synthesizer == nullptr) { return; }
+        auto ts = sess->tts_stream;
+        TtsStreamState::ChunkJob job{};
+        job.tokens          = std::move(sess->tts_tokens);
+        job.hidden          = std::move(sess->tts_hidden_bf16);
+        job.transcript_hint = sess->decoder->accumulated_content();
+        job.is_final        = is_final;
+        sess->tts_tokens.clear();
+        sess->tts_hidden_bf16.clear();
+
+        bool need_launch = false;
+        {
+            std::lock_guard lk(ts->mu);
+            if (final_comp) { ts->final_comp = std::move(final_comp); }
+            ts->queue.push_back(std::move(job));
+            if (!ts->worker_running) {
+                ts->worker_running = true;
+                need_launch        = true;
+            }
+        }
+        if (!need_launch) { return; }
+
+        TaskPool::Task drain = [this, sess, ts]() {
+            for (;;) {
+                TtsStreamState::ChunkJob cur{};
+                {
+                    std::lock_guard lk(ts->mu);
+                    if (ts->queue.empty() || ts->cancelled.load(std::memory_order_acquire) ||
+                        stop_flag.load(std::memory_order_acquire)) {
+                        ts->worker_running = false;
+                        return;
+                    }
+                    cur = std::move(ts->queue.front());
+                    ts->queue.pop_front();
+                }
+
+                if (sess->stream->is_cancelled() || ts->cancelled.load(std::memory_order_acquire)) {
+                    std::lock_guard lk(ts->mu);
+                    ts->queue.clear();
+                    ts->worker_running = false;
+                    post_control([this, rid = sess->req_id]() { finish_direct_session(rid); });
+                    return;
+                }
+
+                try {
+                    if (!ts->session) {
+                        model::SpeechStreamOptions sopts{};
+                        sopts.voice = detail::resolve_audio_voice(*config.audio_synthesizer,
+                                                                  sess->creq.audio_output.voice,
+                                                                  cur.transcript_hint);
+                        sopts.seed =
+                            static_cast<std::uint64_t>(sess->creq.sampling.seed.value_or(0));
+                        ts->session        = config.audio_synthesizer->create_stream(sopts);
+                        ts->voice_resolved = true;
+                    }
+                    auto chunk = ts->session->push_text_chunk(cur.tokens, cur.hidden, cur.is_final);
+                    if (!chunk.pcm16_bytes.empty() &&
+                        !ts->cancelled.load(std::memory_order_acquire)) {
+                        protocol::AudioOutputPayload ap{};
+                        ap.id          = "audio_" + sess->resp_id;
+                        ap.data_base64 = detail::encode_base64(chunk.pcm16_bytes);
+                        ap.expires_at  = sess->created_ts + 3600;
+                        post_control([this, sess, ap = std::move(ap)]() mutable {
+                            if (direct_sessions.find(sess->req_id) == direct_sessions.end()) return;
+                            if (sess->stream->is_cancelled()) return;
+                            if (!start_direct_stream(sess)) return;
+                            protocol::CanonicalStreamDelta ad{};
+                            ad.audio_delta = std::move(ap);
+                            std::string audio_buf;
+                            sess->emitter.emit_delta(audio_buf, ad);
+                            if (enqueue_sse_bytes(sess, std::move(audio_buf))) {
+                                flush_direct_session(sess, steady_now_ns());
+                            }
+                        });
+                    }
+                    if (cur.is_final) {
+                        std::shared_ptr<protocol::CanonicalCompletion> comp_ptr;
+                        {
+                            std::lock_guard lk(ts->mu);
+                            comp_ptr           = std::move(ts->final_comp);
+                            ts->worker_running = false;
+                        }
+                        if (comp_ptr) {
+                            post_control([this, sess, comp_ptr]() {
+                                finalize_direct_completion(sess, std::move(*comp_ptr),
+                                                           steady_now_ns());
+                            });
+                        }
+                        return;
+                    }
+                } catch (const std::exception& ex) {
+                    std::string msg = ex.what();
+                    {
+                        std::lock_guard lk(ts->mu);
+                        ts->queue.clear();
+                        ts->worker_running = false;
+                    }
+                    post_control([this, sess, msg = std::move(msg)]() {
+                        if (direct_sessions.find(sess->req_id) == direct_sessions.end()) return;
+                        fail_direct(sess, {500, "audio_synthesis_error", {}, msg});
+                    });
+                    return;
+                }
+            }
+        };
+        if (frontend_pool.try_enqueue(drain) != EnqueueResult::Accepted) {
+            {
+                std::lock_guard lk(ts->mu);
+                ts->worker_running = false;
+            }
+            fail_direct(sess,
+                        {503, "overloaded", "overloaded", "audio synthesis queue saturated"});
+        }
+    }
+
+    static bool ends_with_sentence_punct(std::string_view s) noexcept {
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) { s.remove_suffix(1); }
+        if (s.empty()) { return false; }
+        const char c = s.back();
+        if (c == '.' || c == '!' || c == '?' || c == '\n' || c == ';') { return true; }
+        return s.ends_with("\xE3\x80\x82") || // 。
+               s.ends_with("\xEF\xBC\x81") || // ！
+               s.ends_with("\xEF\xBC\x9F") || // ？
+               s.ends_with("\xEF\xBC\x8C");   // ，
+    }
+
     void handle_direct_delta(const std::shared_ptr<DirectRequestSession>& sess,
                              const engine::RequestDeltaEvent& ev, std::uint64_t now_ns) {
         record_delta(ev, sess->received_ns, now_ns);
@@ -1782,6 +1951,12 @@ struct ServingRuntime::Impl {
                 flush_direct_session(sess, now_ns);
                 if (direct_sessions.find(sess->req_id) == direct_sessions.end()) return;
             }
+            if (sess->stream_chunked_tts && !ev.finished &&
+                (sess->tts_tokens.size() >= 8U ||
+                 (sess->tts_tokens.size() >= 4U &&
+                  ends_with_sentence_punct(sess->decoder->accumulated_content())))) {
+                enqueue_streaming_tts_chunk(sess, /*is_final=*/false);
+            }
             if (sess->decoder->stopped_by_stop_string() && !ev.finished) {
                 engine_rt.cancel(sess->req_id);
             }
@@ -1865,6 +2040,20 @@ struct ServingRuntime::Impl {
             comp.max_output_tokens    = request.sampling.max_tokens;
         }
 
+        if (sess->stream_chunked_tts && config.audio_synthesizer != nullptr &&
+            ev.finish_reason != engine::FinishReason::Cancelled) {
+            bool had_prior = false;
+            if (sess->tts_stream) {
+                std::lock_guard lk(sess->tts_stream->mu);
+                had_prior = sess->tts_stream->session != nullptr || !sess->tts_stream->queue.empty();
+            }
+            if (!sess->tts_tokens.empty() || had_prior) {
+                auto comp_ptr = std::make_shared<protocol::CanonicalCompletion>(std::move(comp));
+                enqueue_streaming_tts_chunk(sess, /*is_final=*/true, std::move(comp_ptr));
+                return;
+            }
+        }
+
         if (sess->capture_tts && config.audio_synthesizer != nullptr &&
             !sess->tts_tokens.empty() && ev.finish_reason != engine::FinishReason::Cancelled) {
             auto tokens    = std::move(sess->tts_tokens);
@@ -1886,15 +2075,15 @@ struct ServingRuntime::Impl {
                     model::SpeechSynthesisRequest sreq{};
                     sreq.text_tokens      = tokens;
                     sreq.text_hidden_bf16 = hidden;
-                    sreq.voice            = resolve_audio_voice(*config.audio_synthesizer,
-                                                                voice_req, comp_ptr->content);
+                    sreq.voice            = detail::resolve_audio_voice(
+                        *config.audio_synthesizer, voice_req, comp_ptr->content);
                     sreq.format           = format;
                     sreq.seed             = seed;
                     auto sres             = config.audio_synthesizer->synthesize(sreq);
                     if (!sres.audio_bytes.empty()) {
                         protocol::AudioOutputPayload ap{};
                         ap.id           = "audio_" + comp_ptr->response_id;
-                        ap.data_base64  = encode_base64(sres.audio_bytes);
+                        ap.data_base64  = detail::encode_base64(sres.audio_bytes);
                         ap.transcript   = comp_ptr->content;
                         ap.expires_at   = comp_ptr->created_ts + 3600;
                         comp_ptr->audio = std::move(ap);
@@ -2250,6 +2439,13 @@ struct ServingRuntime::Impl {
                         mux_requests.emplace(item.req_id, std::move(item.mux_sess));
                     }
                     break;
+                case DeliveryItem::Kind::RegisterWs:
+                    ws_requests.emplace(item.req_id, WsRequestEntry{std::move(item.ws_on_delta),
+                                                                    std::move(item.ws_on_error)});
+                    break;
+                case DeliveryItem::Kind::UnregisterWs:
+                    ws_requests.erase(item.req_id);
+                    break;
                 case DeliveryItem::Kind::UpdateMuxPrompt:
                     if (auto mit = mux_requests.find(item.req_id); mit != mux_requests.end()) {
                         mit->second->prompt_tokens = std::move(item.prompt_tokens);
@@ -2270,6 +2466,11 @@ struct ServingRuntime::Impl {
                                    mit != mux_requests.end()) {
                             auto ms = mit->second;
                             handle_mux_delta(ms, ev, item.observed_ns);
+                        } else if (auto wit = ws_requests.find(ev.request_id);
+                                   wit != ws_requests.end()) {
+                            auto cb = wit->second.on_delta;
+                            if (ev.finished) { ws_requests.erase(wit); }
+                            if (cb) { cb(ev); }
                         } else {
                             // A closed mux session can retire before its final engine delta.
                             release_unsent_prefill(ev);
@@ -2392,6 +2593,472 @@ struct ServingRuntime::Impl {
         event_streams.clear();
         for (const auto& [id, session] : direct_sessions) cancel_request(id, session->received_ns);
         for (const auto& [id, session] : mux_requests) cancel_request(id, session->received_ns);
+        ws_requests.clear();
+    }
+
+    // ---------- Voice Registry & Real-Time WebSocket Host Helpers ----------
+
+    std::string resolve_or_clone_voice(std::string_view requested_voice,
+                                       std::string_view ref_audio_b64,
+                                       std::string_view ref_audio_fmt,
+                                       std::string_view transcript_hint) {
+        if (config.audio_synthesizer == nullptr) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "model does not support audio output", "/audio");
+        }
+        if (!ref_audio_b64.empty()) {
+            const auto raw = detail::decode_base64(ref_audio_b64);
+            if (raw.empty()) {
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "reference_audio decoded to empty bytes",
+                                   "/audio/reference_audio");
+            }
+            const auto h = hash128(std::as_bytes(std::span<const std::uint8_t>(raw)));
+            char name_buf[48];
+            std::snprintf(name_buf, sizeof(name_buf), "clone_%016llx%016llx",
+                          static_cast<unsigned long long>(h.hi),
+                          static_cast<unsigned long long>(h.lo));
+            std::string voice_name(name_buf);
+
+            std::lock_guard lk(voice_clone_mu);
+            const auto existing = config.audio_synthesizer->available_voices();
+            if (std::ranges::find(existing, voice_name) == existing.end()) {
+                if (!config.voice_extract_hook) {
+                    throw RequestError(
+                        RequestErrorKind::InvalidRequest,
+                        "runtime reference_audio voice cloning is not configured on this server "
+                        "(start with --voice-assets-dir or register features via POST /v1/audio/voices)",
+                        "/audio/reference_audio");
+                }
+                auto feats = config.voice_extract_hook(
+                    raw, ref_audio_fmt.empty() ? std::string_view("wav") : ref_audio_fmt);
+                config.audio_synthesizer->register_voice(voice_name, feats.prompt_tokens,
+                                                         feats.prompt_mels_80_by_t,
+                                                         feats.spk_emb_192);
+            }
+            return voice_name;
+        }
+        return detail::resolve_audio_voice(*config.audio_synthesizer, requested_voice,
+                                           transcript_hint);
+    }
+
+    bool consume_ws_cancelled(model::RequestId req_id) {
+        std::lock_guard lk(ws_cancel_mu);
+        return ws_cancelled_ids.erase(req_id) > 0U;
+    }
+
+    void cancel_ws_request(model::RequestId req_id) {
+        if (req_id == 0U) return;
+        {
+            std::lock_guard lk(ws_cancel_mu);
+            ws_cancelled_ids.insert(req_id);
+        }
+        engine_rt.cancel(req_id);
+    }
+
+    model::RequestId submit_ws_realtime_turn(protocol::CanonicalRequest creq,
+                                             detail::RealtimeHost::DeltaCallback on_delta,
+                                             detail::RealtimeHost::ErrorCallback on_error) {
+        const model::RequestId eng_id = next_req_id.fetch_add(1U, std::memory_order_relaxed);
+        TaskPool::Task task = [this, eng_id, creq = std::move(creq),
+                               on_delta = std::move(on_delta),
+                               on_error = std::move(on_error)]() mutable {
+            if (consume_ws_cancelled(eng_id)) return;
+            try {
+                if (draining.load(std::memory_order_acquire)) {
+                    throw std::runtime_error("server is draining");
+                }
+                const auto esnap = engine_rt.snapshot();
+                if (!esnap.healthy) {
+                    throw std::runtime_error(esnap.fatal_error.empty() ? "engine is unhealthy"
+                                                                       : esnap.fatal_error);
+                }
+                if (esnap.role == ServingRole::PrefillOnly ||
+                    esnap.role == ServingRole::DecodeOnly) {
+                    throw std::runtime_error("realtime requires unified serving role");
+                }
+                if (creq.model.empty()) { creq.model = config.model_id; }
+
+                const std::size_t limit = config.engine.model_spec.max_context_tokens;
+                const frontend::PrepareOptions prep_opts{
+                    .defer_multimodal_tokenization = static_cast<bool>(config.multimodal_hook),
+                    .sampling_defaults             = config.engine.model_spec.sampling_defaults,
+                    .max_prompt_tokens             = limit ? limit + 1U : 0U,
+                };
+                auto prepared = frontend->prepare_prompt(creq, prep_opts);
+                check_prompt_limit(prepared, limit);
+
+                engine::RequestSpec rspec{};
+                if (prepared.has_multimodal()) {
+                    if (!config.multimodal_hook) {
+                        throw std::invalid_argument("model cannot process media inputs");
+                    }
+                    expand_media(creq, prepared, rspec, false, [this, eng_id]() {
+                        std::lock_guard lk(ws_cancel_mu);
+                        return ws_cancelled_ids.contains(eng_id);
+                    });
+                    check_prompt_limit(prepared, limit);
+                }
+                protocol::validate_prompt_tokens(prepared.token_ids,
+                                                 config.engine.model_spec.vocab_size);
+                rspec.request_id             = eng_id;
+                rspec.namespace_id           = prepared.namespace_id;
+                rspec.prompt_tokens          = std::move(prepared.token_ids);
+                rspec.mm_tags                = std::move(prepared.mm_tags);
+                rspec.max_output_tokens      = creq.sampling.max_tokens.value_or(0U);
+                rspec.thinking_budget        = prepared.thinking_budget;
+                rspec.reasoning_close_tokens = std::move(prepared.reasoning_close_tokens);
+                rspec.capture_hidden_states  = creq.audio_output.enabled;
+                rspec.sampling = resolve_sampling(creq.sampling, prepared.sampling_defaults);
+                rspec.constraint   = std::move(prepared.constraint);
+                rspec.continuation = std::move(prepared.continuation);
+                copy_boundaries(rspec, prepared);
+                prepare_output(rspec);
+                if (grammar_compiler) {
+                    rspec.grammar_session = grammar_compiler->compile_async(prepared);
+                }
+                rspec.reasoning_close = std::move(prepared.reasoning_close);
+                bind_thinking_budget(rspec);
+                rspec.arrival_ns = steady_now_ns();
+
+                if (consume_ws_cancelled(eng_id)) return;
+                DeliveryItem reg;
+                reg.kind        = DeliveryItem::Kind::RegisterWs;
+                reg.req_id      = eng_id;
+                reg.ws_on_delta = std::move(on_delta);
+                reg.ws_on_error = on_error;
+                push_delivery(std::move(reg));
+
+                (void)engine_rt.submit(std::move(rspec));
+                if (consume_ws_cancelled(eng_id)) { engine_rt.cancel(eng_id); }
+            } catch (const std::exception& ex) {
+                (void)consume_ws_cancelled(eng_id);
+                if (on_error) { on_error(ex.what()); }
+            }
+        };
+        if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
+            if (on_error) { on_error("frontend queue saturated"); }
+            return 0U;
+        }
+        return eng_id;
+    }
+
+    model::RequestId submit_ws_duplex_unit(frontend::PreparedPrompt prepared,
+                                           model::SamplingConfig sampling,
+                                           std::uint32_t max_output_tokens, bool capture_hidden,
+                                           detail::RealtimeHost::DeltaCallback on_delta,
+                                           detail::RealtimeHost::ErrorCallback on_error) {
+        const model::RequestId eng_id = next_req_id.fetch_add(1U, std::memory_order_relaxed);
+        TaskPool::Task task = [this, eng_id, prepared = std::move(prepared),
+                               sampling = std::move(sampling), max_output_tokens, capture_hidden,
+                               on_delta = std::move(on_delta),
+                               on_error = std::move(on_error)]() mutable {
+            if (consume_ws_cancelled(eng_id)) return;
+            try {
+                if (draining.load(std::memory_order_acquire)) {
+                    throw std::runtime_error("server is draining");
+                }
+                const auto esnap = engine_rt.snapshot();
+                if (!esnap.healthy) {
+                    throw std::runtime_error(esnap.fatal_error.empty() ? "engine is unhealthy"
+                                                                       : esnap.fatal_error);
+                }
+                const std::size_t limit = config.engine.model_spec.max_context_tokens;
+                engine::RequestSpec rspec{};
+                if (prepared.has_multimodal()) {
+                    if (!config.multimodal_hook) {
+                        throw std::invalid_argument("model cannot process media inputs");
+                    }
+                    expand_media({}, prepared, rspec, false, [this, eng_id]() {
+                        std::lock_guard lk(ws_cancel_mu);
+                        return ws_cancelled_ids.contains(eng_id);
+                    });
+                    check_prompt_limit(prepared, limit);
+                } else if (!prepared.tokenized || prepared.token_ids.empty()) {
+                    protocol::CanonicalRequest raw{};
+                    raw.api        = protocol::ApiFormat::OpenAiCompletions;
+                    raw.model      = config.model_id;
+                    raw.raw_prompt = prepared.rendered_prompt;
+                    const frontend::PrepareOptions prep_opts{
+                        .defer_multimodal_tokenization = false,
+                        .sampling_defaults = config.engine.model_spec.sampling_defaults,
+                        .max_prompt_tokens = limit ? limit + 1U : 0U,
+                    };
+                    auto tok_p         = frontend->prepare_prompt(raw, prep_opts);
+                    prepared.token_ids = std::move(tok_p.token_ids);
+                    prepared.truncated_prompt_budget = tok_p.truncated_prompt_budget;
+                    prepared.tokenized = true;
+                    check_prompt_limit(prepared, limit);
+                }
+                protocol::validate_prompt_tokens(prepared.token_ids,
+                                                 config.engine.model_spec.vocab_size);
+                rspec.request_id            = eng_id;
+                rspec.namespace_id          = prepared.namespace_id;
+                rspec.prompt_tokens         = std::move(prepared.token_ids);
+                rspec.mm_tags               = std::move(prepared.mm_tags);
+                rspec.max_output_tokens     = max_output_tokens;
+                rspec.sampling              = std::move(sampling);
+                rspec.capture_hidden_states = capture_hidden;
+                copy_boundaries(rspec, prepared);
+                prepare_output(rspec);
+                rspec.arrival_ns = steady_now_ns();
+
+                if (consume_ws_cancelled(eng_id)) return;
+                DeliveryItem reg;
+                reg.kind        = DeliveryItem::Kind::RegisterWs;
+                reg.req_id      = eng_id;
+                reg.ws_on_delta = std::move(on_delta);
+                reg.ws_on_error = on_error;
+                push_delivery(std::move(reg));
+
+                (void)engine_rt.submit(std::move(rspec));
+                if (consume_ws_cancelled(eng_id)) { engine_rt.cancel(eng_id); }
+            } catch (const std::exception& ex) {
+                (void)consume_ws_cancelled(eng_id);
+                if (on_error) { on_error(ex.what()); }
+            }
+        };
+        if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
+            if (on_error) { on_error("frontend queue saturated"); }
+            return 0U;
+        }
+        return eng_id;
+    }
+
+    void handle_ws_upgrade(net::HttpRequest req, std::shared_ptr<net::WebSocketSession> ws) {
+        if (draining.load(std::memory_order_acquire)) {
+            ws->close(1001, "server draining");
+            return;
+        }
+        if (req.path == "/v1/realtime") {
+            detail::attach_openai_realtime_session(*realtime_host, std::move(req), std::move(ws));
+            return;
+        }
+        if (req.path == "/v1/duplex") {
+            detail::attach_minicpm_duplex_session(*realtime_host, std::move(req), std::move(ws));
+            return;
+        }
+        ws->close(1008, "unsupported websocket endpoint");
+    }
+
+    void handle_voices_list(const HttpApi& api,
+                            const std::shared_ptr<net::ResponseStream>& stream) {
+        std::string body;
+        json::Writer w(body);
+        w.begin_obj();
+        w.key("object");
+        w.val_str("list");
+        w.key("default_voice");
+        w.val_str(config.audio_synthesizer ? config.audio_synthesizer->default_voice()
+                                           : std::string{});
+        w.key("voice_cloning_enabled");
+        w.val_bool(config.audio_synthesizer != nullptr &&
+                   static_cast<bool>(config.voice_extract_hook));
+        w.key("data");
+        w.begin_arr();
+        if (config.audio_synthesizer != nullptr) {
+            for (const auto& v : config.audio_synthesizer->list_voices()) {
+                w.begin_obj();
+                w.key("id");
+                w.val_str(v.name);
+                w.key("name");
+                w.val_str(v.name);
+                w.key("object");
+                w.val_str("audio.voice");
+                w.key("embedded");
+                w.val_bool(v.embedded);
+                w.key("prompt_tokens");
+                w.val_u64(v.prompt_tokens);
+                w.end_obj();
+            }
+        }
+        w.end_arr();
+        w.end_obj();
+        stream->send_response({200, "application/json", api.headers(), std::move(body)});
+    }
+
+    void handle_voices_register(net::HttpRequest req, const HttpApi& api,
+                                const std::shared_ptr<net::ResponseStream>& stream) {
+        if (config.audio_synthesizer == nullptr) {
+            stream->send_response(api.error(
+                {400, "invalid_request_error", "audio_unsupported",
+                 "model does not support audio output"}));
+            return;
+        }
+        TaskPool::Task task = [this, req = std::move(req), api, stream]() mutable {
+            try {
+                const auto doc  = json::Doc::parse(req.body);
+                const auto root = doc.root();
+                if (!root.is_object()) {
+                    throw RequestError(RequestErrorKind::InvalidRequest,
+                                       "request body must be a JSON object");
+                }
+                const auto name_opt = root.find("name").try_string();
+                if (!name_opt || !is_valid_voice_name(*name_opt)) {
+                    throw RequestError(RequestErrorKind::InvalidRequest,
+                                       "voice 'name' must be 1..64 chars of [A-Za-z0-9._-]",
+                                       "/name");
+                }
+                const std::string name(*name_opt);
+
+                VoiceCloneFeatures feats{};
+                std::string ref_b64;
+                std::string ref_fmt = std::string(root.find("format").try_string().value_or("wav"));
+                if (const auto ra = root.find("reference_audio"); ra.valid() && !ra.is_null()) {
+                    if (ra.is_string()) {
+                        ref_b64 = std::string(ra.as_string());
+                    } else if (ra.is_object()) {
+                        ref_b64 = std::string(ra.find("data").try_string().value_or(""));
+                        ref_fmt = std::string(ra.find("format").try_string().value_or(ref_fmt));
+                    }
+                } else if (const auto a = root.find("audio").try_string(); a && !a->empty()) {
+                    ref_b64 = std::string(*a);
+                }
+
+                if (!ref_b64.empty()) {
+                    if (!config.voice_extract_hook) {
+                        throw RequestError(
+                            RequestErrorKind::InvalidRequest,
+                            "runtime reference_audio extraction is not enabled on this server "
+                            "(start with --voice-assets-dir or supply pre-extracted "
+                            "prompt_tokens/prompt_mels_f32_b64/spk_emb_f32_b64)",
+                            "/reference_audio");
+                    }
+                    const auto raw = detail::decode_base64(ref_b64);
+                    if (raw.empty()) {
+                        throw RequestError(RequestErrorKind::InvalidRequest,
+                                           "reference_audio decoded to empty bytes",
+                                           "/reference_audio");
+                    }
+                    feats = config.voice_extract_hook(raw, ref_fmt);
+                } else if (const auto pt = root.find("prompt_tokens"); pt.is_array()) {
+                    for (const auto el : pt.array()) {
+                        const auto v = el.try_i64();
+                        if (!v || *v < 0) {
+                            throw RequestError(RequestErrorKind::InvalidRequest,
+                                               "prompt_tokens elements must be non-negative integers",
+                                               "/prompt_tokens");
+                        }
+                        feats.prompt_tokens.push_back(static_cast<std::int32_t>(*v));
+                    }
+                    if (feats.prompt_tokens.empty()) {
+                        throw RequestError(RequestErrorKind::InvalidRequest,
+                                           "prompt_tokens must not be empty", "/prompt_tokens");
+                    }
+                    const auto mels_b64 = root.find("prompt_mels_f32_b64").try_string();
+                    if (!mels_b64 || mels_b64->empty()) {
+                        throw RequestError(RequestErrorKind::InvalidRequest,
+                                           "missing prompt_mels_f32_b64", "/prompt_mels_f32_b64");
+                    }
+                    const auto mels_bytes = detail::decode_base64(*mels_b64);
+                    const std::size_t expected_mel_floats = feats.prompt_tokens.size() * 2U * 80U;
+                    if (mels_bytes.size() != expected_mel_floats * sizeof(float)) {
+                        throw RequestError(
+                            RequestErrorKind::InvalidRequest,
+                            "prompt_mels_f32_b64 byte size must equal prompt_tokens.size()*2*80*4",
+                            "/prompt_mels_f32_b64");
+                    }
+                    feats.prompt_mels_80_by_t.resize(expected_mel_floats);
+                    std::memcpy(feats.prompt_mels_80_by_t.data(), mels_bytes.data(),
+                                mels_bytes.size());
+
+                    if (const auto spk_b64 = root.find("spk_emb_f32_b64").try_string();
+                        spk_b64 && !spk_b64->empty()) {
+                        const auto spk_bytes = detail::decode_base64(*spk_b64);
+                        if (spk_bytes.size() != 192U * sizeof(float)) {
+                            throw RequestError(RequestErrorKind::InvalidRequest,
+                                               "spk_emb_f32_b64 must decode to 192 float32 values",
+                                               "/spk_emb_f32_b64");
+                        }
+                        feats.spk_emb_192.resize(192U);
+                        std::memcpy(feats.spk_emb_192.data(), spk_bytes.data(), spk_bytes.size());
+                    } else if (const auto spk_arr = root.find("spk_emb"); spk_arr.is_array()) {
+                        for (const auto el : spk_arr.array()) {
+                            if (!el.is_number()) {
+                                throw RequestError(RequestErrorKind::InvalidRequest,
+                                                   "spk_emb elements must be numbers", "/spk_emb");
+                            }
+                            feats.spk_emb_192.push_back(static_cast<float>(el.as_f64()));
+                        }
+                        if (feats.spk_emb_192.size() != 192U) {
+                            throw RequestError(RequestErrorKind::InvalidRequest,
+                                               "spk_emb must have 192 floats", "/spk_emb");
+                        }
+                    } else {
+                        throw RequestError(RequestErrorKind::InvalidRequest,
+                                           "missing spk_emb_f32_b64 or spk_emb", "/spk_emb_f32_b64");
+                    }
+                } else {
+                    throw RequestError(
+                        RequestErrorKind::InvalidRequest,
+                        "specify either 'reference_audio' (base64 WAV/PCM) or pre-extracted "
+                        "'prompt_tokens' + 'prompt_mels_f32_b64' + 'spk_emb_f32_b64'");
+                }
+
+                config.audio_synthesizer->register_voice(
+                    name, feats.prompt_tokens, feats.prompt_mels_80_by_t, feats.spk_emb_192);
+
+                std::string body;
+                json::Writer w(body);
+                w.begin_obj();
+                w.key("id");
+                w.val_str(name);
+                w.key("name");
+                w.val_str(name);
+                w.key("object");
+                w.val_str("audio.voice");
+                w.key("embedded");
+                w.val_bool(false);
+                w.key("prompt_tokens");
+                w.val_u64(feats.prompt_tokens.size());
+                w.end_obj();
+                stream->send_response({200, "application/json", api.headers(), std::move(body)});
+            } catch (const std::exception& ex) {
+                stream->send_response(api.error(protocol::classify_request_error(ex)));
+            }
+        };
+        if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
+            stream->send_response(
+                api.error({503, "overloaded", "overloaded", "frontend queue saturated"}));
+        }
+    }
+
+    void handle_voices_delete(std::string_view name, const HttpApi& api,
+                              const std::shared_ptr<net::ResponseStream>& stream) {
+        if (config.audio_synthesizer == nullptr) {
+            stream->send_response(api.error(
+                {400, "invalid_request_error", "audio_unsupported",
+                 "model does not support audio output"}));
+            return;
+        }
+        if (name.empty()) {
+            stream->send_response(
+                api.error({400, "invalid_request_error", "invalid_name", "empty voice name"}));
+            return;
+        }
+        if (config.audio_synthesizer->remove_voice(name)) {
+            std::string body;
+            json::Writer w(body);
+            w.begin_obj();
+            w.key("id");
+            w.val_str(name);
+            w.key("deleted");
+            w.val_bool(true);
+            w.end_obj();
+            stream->send_response({200, "application/json", api.headers(), std::move(body)});
+            return;
+        }
+        const auto voices = config.audio_synthesizer->list_voices();
+        for (const auto& v : voices) {
+            if (v.name == name && v.embedded) {
+                stream->send_response(api.error(
+                    {400, "invalid_request_error", "embedded_voice",
+                     "cannot delete embedded artifact voice: " + std::string(name)}));
+                return;
+            }
+        }
+        stream->send_response(
+            api.error({404, "not_found", "voice_not_found", "voice not found: " + std::string(name)}));
     }
 
     // ---------- External HTTP/1.1 handling ----------
@@ -2461,6 +3128,18 @@ struct ServingRuntime::Impl {
                 config.model_id, config.engine.model_spec.max_context_tokens, "ninfer"}};
             stream->send_response(net::HttpResponse{200, "application/json", api.headers(),
                                                     protocol::encode_models_list_json(models)});
+            return;
+        }
+        if (req.method == "GET" && req.path == "/v1/audio/voices") {
+            handle_voices_list(api, stream);
+            return;
+        }
+        if (req.method == "POST" && req.path == "/v1/audio/voices") {
+            handle_voices_register(std::move(req), api, stream);
+            return;
+        }
+        if (req.method == "DELETE" && req.path.starts_with("/v1/audio/voices/")) {
+            handle_voices_delete(std::string_view(req.path).substr(17U), api, stream);
             return;
         }
         if (req.method == "GET" && req.path == "/metrics") {
@@ -2646,7 +3325,15 @@ struct ServingRuntime::Impl {
                     throw RequestError(RequestErrorKind::InvalidRequest,
                                        "model does not support audio output", "/modalities");
                 }
-                (void)resolve_audio_voice(*config.audio_synthesizer, creq.audio_output.voice, "");
+                if (!creq.audio_output.reference_audio_base64.empty()) {
+                    creq.audio_output.voice = resolve_or_clone_voice(
+                        creq.audio_output.voice, creq.audio_output.reference_audio_base64,
+                        creq.audio_output.reference_audio_format, "");
+                    creq.audio_output.reference_audio_base64.clear();
+                } else {
+                    (void)detail::resolve_audio_voice(*config.audio_synthesizer,
+                                                      creq.audio_output.voice, "");
+                }
             }
         } catch (const std::exception& e) {
             reject(protocol::classify_request_error(e));
